@@ -27,9 +27,20 @@ META_ALERTS = {"CardinalityCapTripped"}  # pipeline health, not a domain fault
 # scenario -> (alert, labels) pairs that must fire; nothing else may (seed 42)
 EXPECTED = {
     "normal": set(),
-    # hung orders.lookup calls time out; support retries, then some tasks give up
-    "tool_outage": {("ToolErrorRateHigh", "tool=orders.lookup"), ("TaskFailureRateHigh", "agent=support"),
-                    ("TaskLatencySLOBreached", "agent=support")},
+    # hung orders.lookup calls time out and hold gateway slots, so healthy calls queue and are
+    # rejected; support retries, then some tasks give up
+    "tool_outage": {("ToolErrorRateHigh", "tool=orders.lookup"), ("GatewaySaturated", "tool=orders.lookup"),
+                    ("TaskFailureRateHigh", "agent=support"), ("TaskLatencySLOBreached", "agent=support")},
+    # slower model calls slow every task; nothing fails
+    "provider_slowdown": {("ModelTTFTHigh", ""), ("TaskLatencySLOBreached", "agent=support"),
+                          ("TaskLatencySLOBreached", "agent=analytics")},
+    # tripled traffic runs into the shared token quota; the big-context agents can't fit their calls
+    # under it and run out of retries
+    "traffic_spike": {("ProviderQuotaNearLimit", ""),
+                      ("ModelCallsRateLimited", "agent=support"), ("ModelCallsRateLimited", "agent=research"),
+                      ("ModelCallsRateLimited", "agent=coding"), ("ModelCallsRateLimited", "agent=analytics"),
+                      ("TaskFailureRateHigh", "agent=research"), ("TaskFailureRateHigh", "agent=coding"),
+                      ("TasksQueueing", "agent=research"), ("TasksQueueing", "agent=coding")},
 }
 
 _runs = {}
@@ -119,6 +130,40 @@ class PlatformTest(unittest.TestCase):
                 self.assertLess(max(v for v in s["values"] if v is not None), 1)
 
 
+class ProviderTest(unittest.TestCase):
+    def test_provider_never_admits_more_than_the_quota(self):
+        m = agents.Platform(ADAPTER.scenarios()["traffic_spike"], 3)
+        for t in range(10, 4 * 3600, 10):
+            m.step(t, 10)
+            self.assertLessEqual(m._tpm_used, agents.PROVIDER_TPM)
+
+    def test_quota_squeezes_out_the_biggest_requests_first(self):
+        r = run("traffic_spike")
+        f = {a: r.model.m_finished.get(a, "rate_limited") / r.model.m_started.get(a) for a in agents.AGENTS}
+        self.assertGreater(f["research"], 5 * f["support"])
+
+    def test_slowdown_delays_tasks_without_failing_them(self):
+        r = run("provider_slowdown")
+        for a in agents.AGENTS:
+            self.assertEqual(sum(r.model.m_finished.get(a, o) for o in agents.OUTCOMES if o != "success"), 0)
+
+    def test_normal_day_leaves_quota_headroom(self):
+        for seed in (42, 1):
+            r = run("normal", seed)
+            peak = max(v for v in series(r, "agent_provider_tokens_per_minute", 0, r.end)[0]["values"] if v)
+            self.assertLess(peak, 0.8 * agents.PROVIDER_TPM)
+
+    def test_rate_limited_tasks_show_every_attempt(self):
+        r = run("traffic_spike")
+        tr = next(tr for tr in r.traces if tr["status"] == "rate_limited")
+        # the last step was refused on every attempt (earlier steps may have been refused, then got in)
+        last = [s for s in tr["spans"] if s["status"] == "rate_limited"][-agents.RATE_LIMIT_ATTEMPTS:]
+        self.assertTrue(last[-1]["name"].endswith(f"(retry {agents.RATE_LIMIT_ATTEMPTS - 1}) (429)"))
+        # exponential backoff with 0.5-1.5x jitter: 2+4+8+16+32 s, at least half of it
+        min_wait = 0.5 * agents.RATE_LIMIT_BACKOFF_S * (2 ** (agents.RATE_LIMIT_ATTEMPTS - 1) - 1)
+        self.assertGreaterEqual(last[-1]["start"] - last[0]["start"], min_wait)
+
+
 class TraceTest(unittest.TestCase):
     def test_every_failed_task_is_traced(self):
         r = run("tool_outage")
@@ -149,13 +194,18 @@ class TraceTest(unittest.TestCase):
         self.assertLess(ok, done * agents.KEEP_OK_TRACE_P * 1.5)
         self.assertGreater(ok, done * agents.KEEP_OK_TRACE_P * 0.5)
 
-    def test_export_keeps_every_problem_trace(self):
+    def test_export_samples_problem_traces_across_the_incident(self):
         r = run("tool_outage")
         data = trace_data(ADAPTER, r.traces)
         kept = {tr["id"] for tr in data["items"]}
-        problems = {tr["id"] for tr in r.traces if tr["status"] != "ok"}
-        self.assertLessEqual(len(problems), len(data["items"]))
-        self.assertTrue(problems <= kept)
+        problems = [tr for tr in r.traces if tr["status"] != "ok"]
+        self.assertGreater(len(problems), 400)        # more than the export keeps...
+        kept_problems = [tr for tr in data["items"] if tr["status"] != "ok"]
+        self.assertEqual(len(kept_problems), 400)
+        self.assertTrue({tr["id"] for tr in kept_problems} <= {tr["id"] for tr in problems})
+        # ...so it keeps a sample spread across the whole incident
+        self.assertLess(kept_problems[0]["t"] - problems[0]["t"], 60)
+        self.assertLess(problems[-1]["t"] - kept_problems[-1]["t"], 60)
 
     def test_every_span_status_and_kind_is_described(self):
         meta = ADAPTER.trace_meta()

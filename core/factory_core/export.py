@@ -99,9 +99,19 @@ def _ms(v):
     return round(v, 3)
 
 
+def _spread(items, n):
+    """Up to n items, evenly spaced through the list (which is in time order)."""
+    if len(items) <= n:
+        return list(items)
+    stride = len(items) / n
+    return [items[int(i * stride)] for i in range(n)]
+
+
 def trace_data(adapter, traces, max_traces=MAX_TRACES):
     """Bound the trace sample: every problem trace first, then evenly spaced
-    good ones up to ``max_traces``. Times are rounded to the millisecond."""
+    good ones up to ``max_traces``. If there are more problem traces than
+    that, keep an evenly spaced sample of them so every part of an incident
+    stays represented. Times are rounded to the millisecond."""
     if not traces:
         return None
     meta = adapter.trace_meta()
@@ -109,11 +119,10 @@ def trace_data(adapter, traces, max_traces=MAX_TRACES):
     is_problem = lambda tr: levels.get(tr["status"], "good" if tr["status"] == "ok" else "warning") != "good"
     problems = [tr for tr in traces if is_problem(tr)]
     good = [tr for tr in traces if not is_problem(tr)]
-    keep = problems[:max_traces]
+    keep = _spread(problems, max_traces)
     room = max_traces - len(keep)
     if room > 0 and good:
-        stride = max(1, len(good) / room)
-        keep += [good[int(i * stride)] for i in range(min(room, len(good)))]
+        keep += _spread(good, room)
     keep.sort(key=lambda tr: (tr["t"], tr["id"]))
     items = []
     for tr in keep:

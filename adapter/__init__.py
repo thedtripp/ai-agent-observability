@@ -18,6 +18,10 @@ TOOL_BAD = 'sum by (tool) (rate(agent_tool_calls_total{outcome!="ok"}[5m]))'
 TOOL_ALL = "sum by (tool) (rate(agent_tool_calls_total[5m]))"
 TOOL_FAIL_RATIO = ('sum(rate(agent_tool_calls_total{outcome!="ok"}[5m])) / '
                    'sum(rate(agent_tool_calls_total[5m]))')
+QUOTA_USE = "agent_provider_tokens_per_minute / agent_provider_quota_tokens_per_minute"
+RATE_LIMITED = ('sum by (agent) (rate(agent_model_calls_total{outcome="rate_limited"}[5m])) / '
+                'sum by (agent) (rate(agent_model_calls_total[5m]))')
+TTFT_P95 = "histogram_quantile(0.95, sum by (le) (rate(agent_model_ttft_seconds_bucket[5m])))"
 GATEWAY_USE = "agent_gateway_inflight / agent_gateway_limit"
 SLOT_USE = "agent_tasks_running / agent_task_slots"
 
@@ -32,7 +36,7 @@ class AgentPlatformAdapter(Adapter):
     title = "AI Agent Observability"
     tagline = ("A simulated AI agent platform: four agents answer tasks by calling a model and calling tools "
                "through a gateway, watched through golden signals, task traces and alerts.")
-    default_scenario = "tool_outage"
+    default_scenario = "traffic_spike"
     topology_interval_s = 300
     cardinality_caps = {}
 
@@ -54,6 +58,7 @@ class AgentPlatformAdapter(Adapter):
             Panel("saturation", "Agent slots and gateway limits in use", "saturation", "ratio", [
                 Query("{agent} slots", f"max by (agent) ({SLOT_USE})"),
                 Query("Busiest tool", f"max({GATEWAY_USE})"),
+                Query("Provider token quota", QUOTA_USE),
             ], y_max=1),
             Panel("errors", "Error ratios", "errors", "ratio", [
                 Query("Tasks failed", TASK_FAIL_RATIO),
@@ -76,6 +81,16 @@ class AgentPlatformAdapter(Adapter):
             Panel("gateway", "Gateway limit in use by tool", "breakdown", "ratio", [
                 Query("{tool}", GATEWAY_USE),
             ], y_max=1),
+            Panel("provider_quota", "Provider tokens per minute vs quota", "breakdown", "count", [
+                Query("Tokens admitted, last minute", "agent_provider_tokens_per_minute"),
+                Query("Quota", "agent_provider_quota_tokens_per_minute"),
+            ]),
+            Panel("rate_limited", "Model calls refused with 429 by agent", "breakdown", "ratio", [
+                Query("{agent}", RATE_LIMITED),
+            ]),
+            Panel("ttft", "Model time to first token p95", "breakdown", "seconds", [
+                Query("All agents", TTFT_P95),
+            ]),
             Panel("model_latency", "Model call latency p95", "breakdown", "seconds", [
                 Query("{agent}",
                       "histogram_quantile(0.95, sum by (agent, le) (rate(agent_model_latency_seconds_bucket[5m])))"),
@@ -103,6 +118,17 @@ class AgentPlatformAdapter(Adapter):
             # the floor (6 calls a minute) keeps one unlucky call at night from reading as 50% errors
             AlertRule("ToolErrorRateHigh", f"{TOOL_BAD} / clamp_min({TOOL_ALL}, 0.1)", ">", 0.05, 5 * 60, "warning",
                       "More than 5% of a busy tool's calls failing for 5 m", "errors", "ratio"),
+            AlertRule("ProviderQuotaNearLimit", QUOTA_USE, ">", 0.9, 5 * 60, "warning",
+                      "Agents using over 90% of the provider's tokens-per-minute quota for 5 m",
+                      "saturation", "ratio"),
+            AlertRule("ModelCallsRateLimited", RATE_LIMITED, ">", 0.05, 5 * 60, "warning",
+                      "More than 5% of an agent's model calls refused with 429 for 5 m", "errors", "ratio"),
+            AlertRule("ModelTTFTHigh", TTFT_P95, ">", 3, 5 * 60, "warning",
+                      "Model p95 time to first token over 3 s for 5 m", "latency", "seconds"),
+            AlertRule("TasksQueueing", "max by (agent) (agent_tasks_waiting)", ">", 0, 5 * 60, "warning",
+                      "Tasks waiting for a free agent slot for 5 m", "saturation", "count"),
+            AlertRule("GatewaySaturated", "max by (tool) (agent_gateway_queued)", ">", 0, 5 * 60, "warning",
+                      "Tool calls waiting at a full gateway limit for 5 m", "saturation", "count"),
             AlertRule("CardinalityCapTripped",
                       "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m]))", ">", 0, 0,
                       "warning", "A metric exceeded its label-cardinality budget; new series dropped",
@@ -187,6 +213,7 @@ class AgentPlatformAdapter(Adapter):
                 "error": {"label": "Tool error", "level": "warning"},
                 "timeout": {"label": "Timed out", "level": "critical"},
                 "rejected": {"label": "Rejected at gateway", "level": "critical"},
+                "rate_limited": {"label": "Rate limited (429)", "level": "critical"},
                 "tool_error": {"label": "Failed: tool", "level": "critical"},
             },
         }

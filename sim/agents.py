@@ -8,12 +8,15 @@ simulation is event-driven: every model call, tool call and gateway wait
 starts and ends at an exact time, so each task's trace has real spans. The
 core still scrapes the metrics every 10 s.
 
-What can go wrong in this stage:
+What can go wrong:
   * an agent's task slots fill up, so new tasks wait for a slot;
   * a tool's gateway concurrency limit fills up, so calls wait, and calls that
     wait too long are rejected;
   * a tool errors or times out. Failed calls retry twice with backoff. After
-    that, the model either works around the missing result or the task fails.
+    that, the model either works around the missing result or the task fails;
+  * the model provider slows down, so every step of every task takes longer;
+  * the agents together go over the provider's tokens-per-minute quota. The
+    provider answers 429; the agent backs off and retries, up to 6 attempts.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
+from collections import deque
 from dataclasses import dataclass, field
 
 from factory_core.metrics import Registry
@@ -55,7 +59,7 @@ AGENTS = {
 }
 TOOLS = {
     "kb.search": ToolSpec(0.4, 0.4, 16, 1500, 30),
-    "orders.lookup": ToolSpec(0.3, 0.35, 8, 600, 10),
+    "orders.lookup": ToolSpec(0.3, 0.35, 6, 600, 10),
     "web.search": ToolSpec(1.0, 0.4, 16, 2000, 30),
     "web.fetch": ToolSpec(2.5, 0.8, 16, 6000, 30),
     "code.search": ToolSpec(0.8, 0.5, 8, 3000, 30),
@@ -72,13 +76,17 @@ CONTINUE_AFTER_TOOL_FAILURE_P = 0.5   # the model works around a missing result
 TTFT_MEDIAN_S = 0.7         # model time to first token
 TOKENS_PER_S = 85           # model output speed
 PREFILL_TOKENS_PER_S = 25000
+PROVIDER_TPM = 4_000_000    # shared tokens-per-minute quota at the model provider
+RATE_LIMIT_ATTEMPTS = 6     # a 429 is retried with exponential backoff and jitter
+RATE_LIMIT_BACKOFF_S = 2.0
 KEEP_OK_TRACE_P = 0.02      # tail sampling: every problem trace, 2% of the rest
 MAX_KEPT_TRACES = 20000
 
 TASK_BUCKETS = (5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 450, 600, 900, 1800)
+TTFT_BUCKETS = (0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 8, 13)
 MODEL_BUCKETS = (0.5, 1, 1.5, 2, 3, 5, 8, 13, 20, 30)
 TOOL_BUCKETS = (0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 180)
-OUTCOMES = ("success", "tool_error")
+OUTCOMES = ("success", "tool_error", "rate_limited")
 
 
 @dataclass(eq=False)
@@ -134,6 +142,8 @@ class Platform:
         self.gateways = {tool: Gateway(tool, spec) for tool, spec in TOOLS.items()}
         self.recent = {a: [] for a in AGENTS}     # (t, ok) of recent finishes, for topology status
         self.tool_recent = {tool: [] for tool in TOOLS}
+        self._tpm_window = deque()                # (t, tokens) admitted by the provider in the last minute
+        self._tpm_used = 0
 
         r = self.registry = Registry()
         self.m_started = r.counter("agent_tasks_started_total", "Tasks received", ("agent",))
@@ -144,9 +154,11 @@ class Platform:
         self.m_running = r.gauge("agent_tasks_running", "Tasks in progress", ("agent",))
         self.m_queued = r.gauge("agent_tasks_waiting", "Tasks waiting for an agent slot", ("agent",))
         self.m_slots = r.gauge("agent_task_slots", "Tasks an agent runs at once", ("agent",))
-        self.m_model_calls = r.counter("agent_model_calls_total", "Model calls", ("agent",))
+        self.m_model_calls = r.counter("agent_model_calls_total", "Model calls, by outcome", ("agent", "outcome"))
         self.m_model_latency = r.histogram("agent_model_latency_seconds", "Model call latency", ("agent",),
                                            MODEL_BUCKETS)
+        self.m_ttft = r.histogram("agent_model_ttft_seconds", "Model time to first token", ("agent",),
+                                  TTFT_BUCKETS)
         self.m_tokens = r.counter("agent_tokens_total", "Model tokens", ("agent", "direction"))
         self.m_tool_calls = r.counter("agent_tool_calls_total", "Tool calls through the gateway, by outcome",
                                       ("tool", "outcome"))
@@ -155,6 +167,9 @@ class Platform:
         self.m_inflight = r.gauge("agent_gateway_inflight", "Tool calls in progress", ("tool",))
         self.m_limit = r.gauge("agent_gateway_limit", "Gateway concurrency limit", ("tool",))
         self.m_gw_queued = r.gauge("agent_gateway_queued", "Tool calls waiting for a gateway slot", ("tool",))
+        self.m_tpm = r.gauge("agent_provider_tokens_per_minute", "Tokens the provider admitted in the last minute")
+        self.m_tpm_quota = r.gauge("agent_provider_quota_tokens_per_minute", "Provider tokens-per-minute quota")
+        self.m_tpm_quota.set(PROVIDER_TPM)
 
         for a, spec in AGENTS.items():
             self.m_started.inc(a, amount=0)
@@ -162,7 +177,8 @@ class Platform:
                 self.m_finished.inc(a, o, amount=0)
             self.m_slo.set(spec.slo_s, a)
             self.m_slots.set(spec.slots, a)
-            self.m_model_calls.inc(a, amount=0)
+            for o in ("ok", "rate_limited"):
+                self.m_model_calls.inc(a, o, amount=0)
             self._at(self._next_arrival(a, 0.0), self._arrive, a)
         for tool, spec in TOOLS.items():
             for o in ("ok", "error", "timeout", "rejected"):
@@ -202,6 +218,14 @@ class Platform:
 
     def _describe(self, f, starting):
         p = f.params
+        if f.kind == "provider_slowdown":
+            return (("fault", f"Model provider degraded: time to first token x{p['ttft']:g}, "
+                              f"output speed /{p['decode']:g}") if starting
+                    else ("recovery", "Model provider latency back to normal"))
+        if f.kind == "agent_surge":
+            who = "Every agent's" if p["agent"] == "all" else f"{p['agent']}"
+            return (("fault", f"{who} traffic x{p['factor']:g}: {p['why']}") if starting
+                    else ("recovery", f"{who} traffic back to normal"))
         if f.kind == "tool_outage":
             return (("fault", f"{p['tool']} backend degraded: {p['share']:.0%} of calls hang until the "
                               f"{TOOLS[p['tool']].timeout_s:.0f} s timeout")
@@ -211,6 +235,9 @@ class Platform:
     # -- tasks -----------------------------------------------------------------
     def _next_arrival(self, agent, now):
         lam = AGENTS[agent].rate * self.scenario.load_at(now)
+        for f in self.scenario.faults_of("agent_surge", now):
+            if f.params["agent"] in (agent, "all"):
+                lam *= f.params["factor"]
         return now + self.rng.expovariate(max(lam, 1e-6))
 
     def _arrive(self, agent):
@@ -235,20 +262,49 @@ class Platform:
             task.span("waiting for an agent slot", "wait", task.arrived, self.t)
         self._model_call(task)
 
-    def _model_call(self, task):
+    def _model_call(self, task, attempt=1):
         out = self.rng.randint(300, 900) if not task.plan else self.rng.randint(120, 500)
-        ttft = TTFT_MEDIAN_S * math.exp(self.rng.gauss(0, 0.35))
-        latency = ttft + task.context / PREFILL_TOKENS_PER_S + out / TOKENS_PER_S
+        final = not task.plan
+        name = "model: write answer" if final else "model: choose next step"
+        self._tpm_expire()
+        if self._tpm_used + task.context + out > PROVIDER_TPM:
+            self._rate_limited(task, name, attempt)
+            return
+        self._tpm_window.append((self.t, task.context + out))
+        self._tpm_used += task.context + out
+        ttft, decode = TTFT_MEDIAN_S, TOKENS_PER_S
+        for f in self._faults("provider_slowdown"):
+            ttft, decode = ttft * f.params["ttft"], decode / f.params["decode"]
+        ttft *= math.exp(self.rng.gauss(0, 0.35))
+        self.m_ttft.observe(ttft, task.agent)
+        latency = ttft + task.context / PREFILL_TOKENS_PER_S + out / decode
         task.doing, task.doing_since = "model call", self.t
-        self.m_model_calls.inc(task.agent)
+        self.m_model_calls.inc(task.agent, "ok")
         self.m_model_latency.observe(latency, task.agent)
         self.m_tokens.inc(task.agent, "input", amount=task.context)
         self.m_tokens.inc(task.agent, "output", amount=out)
-        final = not task.plan
-        name = "model: write answer" if final else f"model: choose next step"
+        if attempt > 1:
+            name += f" (retry {attempt - 1})"
         task.span(name, "model", self.t, self.t + latency, input_tokens=task.context, output_tokens=out)
         task.context += out
         self._at(self.t + latency, self._after_model, task, final)
+
+    def _tpm_expire(self):
+        while self._tpm_window and self._tpm_window[0][0] <= self.t - 60:
+            self._tpm_used -= self._tpm_window.popleft()[1]
+
+    def _rate_limited(self, task, name, attempt):
+        """The provider refuses the call with a 429 at once; back off and retry."""
+        self.m_model_calls.inc(task.agent, "rate_limited")
+        if attempt > 1:
+            name += f" (retry {attempt - 1})"
+        task.span(name + " (429)", "model", self.t, self.t + 0.2, "rate_limited")
+        if attempt >= RATE_LIMIT_ATTEMPTS:
+            self._at(self.t + 0.2, self._finish, task, "rate_limited")
+            return
+        task.doing, task.doing_since = "waiting to retry", self.t
+        wait = RATE_LIMIT_BACKOFF_S * 2 ** (attempt - 1) * self.rng.uniform(0.5, 1.5)
+        self._at(self.t + 0.2 + wait, self._model_call, task, attempt + 1)
 
     def _after_model(self, task, final):
         if final:
@@ -361,6 +417,8 @@ class Platform:
 
     # -- export --------------------------------------------------------------------
     def _export(self):
+        self._tpm_expire()
+        self.m_tpm.set(self._tpm_used)
         for a in AGENTS:
             self.recent[a] = [(t, ok) for t, ok in self.recent[a] if t > self.t - 900]
             self.m_running.set(sum(s is not None for s in self.running[a]), a)

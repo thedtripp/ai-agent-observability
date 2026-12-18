@@ -237,6 +237,14 @@ class TraceExportTest(unittest.TestCase):
         self.assertEqual(out["items"][0]["duration"], 2.5)
         self.assertEqual(out["items"][0]["spans"][0]["duration"], 1.235)
 
+    def test_too_many_problems_are_sampled_across_the_run(self):
+        from factory_core.export import trace_data
+        traces = [self._trace(i, "slow") for i in range(1000)]
+        out = trace_data(self._Adapter(), traces, max_traces=100)
+        ts = [t["t"] for t in out["items"]]
+        self.assertEqual(len(ts), 100)
+        self.assertGreater(ts[-1] - ts[0], 9000)       # not just the first 100 problems
+
     def test_no_traces_exports_nothing(self):
         from factory_core.export import trace_data
         self.assertIsNone(trace_data(self._Adapter(), []))

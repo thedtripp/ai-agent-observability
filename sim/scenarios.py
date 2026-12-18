@@ -48,6 +48,14 @@ def OUTAGE(start, end, tool="orders.lookup", share=0.6):
     return Fault("tool_outage", start, end, {"tool": tool, "share": share})
 
 
+def SLOWDOWN(start, end, ttft=6, decode=2.5):
+    return Fault("provider_slowdown", start, end, {"ttft": ttft, "decode": decode})
+
+
+def SURGE(start, end, agent="all", factor=3, why="launch day"):
+    return Fault("agent_surge", start, end, {"agent": agent, "factor": factor, "why": why})
+
+
 def scenarios() -> dict:
     day = _window(DIURNAL, 9, 6)     # 6 h scenarios run 09:00-15:00 traffic
     return {
@@ -57,4 +65,14 @@ def scenarios() -> dict:
             "tool_outage", "6 h: the orders.lookup backend degrades from 01:30 to 02:15; 60% of calls hang "
                            "until its 10 s timeout. Support tasks retry, then fail or answer without the order.",
             6 * H, day, [OUTAGE(90 * M, 135 * M)]),
+        "provider_slowdown": Scenario(
+            "provider_slowdown", "6 h: the model provider degrades from 02:00 to 02:50; time to first token "
+                                 "rises 6x and output speed drops 2.5x. Every step of every task slows; slots "
+                                 "fill and new tasks wait.",
+            6 * H, day, [SLOWDOWN(120 * M, 170 * M)]),
+        "traffic_spike": Scenario(
+            "traffic_spike", "6 h: launch day doubles traffic on every agent from 02:00 to 03:00. Together "
+                             "the agents go over the provider's tokens-per-minute quota; model calls get 429s "
+                             "and retry, tasks slow down, and slots fill.",
+            6 * H, day, [SURGE(120 * M, 180 * M)]),
     }
