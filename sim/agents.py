@@ -16,7 +16,14 @@ What can go wrong:
     that, the model either works around the missing result or the task fails;
   * the model provider slows down, so every step of every task takes longer;
   * the agents together go over the provider's tokens-per-minute quota. The
-    provider answers 429; the agent backs off and retries, up to 6 attempts.
+    provider answers 429; the agent backs off and retries, up to 6 attempts;
+  * a bad prompt makes an agent loop, calling tools over and over. Each task
+    has a token budget; the platform stops a task that spends it;
+  * web pages carry prompt injections. A guardrail checks every result from an
+    untrusted tool and drops the ones it flags; an injection it misses makes
+    the model try a forbidden action, which the action guardrail blocks;
+  * refunds over $100 wait for a human reviewer. With too few reviewers on
+    shift the approval queue backs up.
 """
 
 from __future__ import annotations
@@ -40,6 +47,8 @@ class AgentSpec:
     steps: tuple         # (min, max) tool calls per task
     tools: tuple         # ((tool, weight), ...)
     prompt_tokens: int   # system prompt + task text
+    token_budget: int    # tokens (input + output) a task may spend before the platform stops it
+    cost_budget: float   # average cost per task the team budgets for, in dollars
 
 
 @dataclass(frozen=True)
@@ -52,10 +61,14 @@ class ToolSpec:
 
 
 AGENTS = {
-    "support": AgentSpec(0.35, 32, 60, (2, 4), (("kb.search", 0.45), ("orders.lookup", 0.55)), 2500),
-    "research": AgentSpec(0.05, 24, 300, (5, 12), (("web.search", 0.45), ("web.fetch", 0.55)), 3000),
-    "coding": AgentSpec(0.06, 32, 600, (4, 9), (("code.search", 0.6), ("code.run_tests", 0.4)), 4000),
-    "analytics": AgentSpec(0.10, 16, 120, (2, 5), (("sql.query", 0.7), ("kb.search", 0.3)), 2000),
+    "support": AgentSpec(0.35, 32, 60, (2, 4), (("kb.search", 0.45), ("orders.lookup", 0.55)), 2500,
+                          60_000, 0.12),
+    "research": AgentSpec(0.05, 24, 300, (5, 12), (("web.search", 0.45), ("web.fetch", 0.55)), 3000,
+                           800_000, 1.10),
+    "coding": AgentSpec(0.06, 32, 600, (4, 9), (("code.search", 0.6), ("code.run_tests", 0.4)), 4000,
+                         350_000, 0.55),
+    "analytics": AgentSpec(0.10, 16, 120, (2, 5), (("sql.query", 0.7), ("kb.search", 0.3)), 2000,
+                            80_000, 0.13),
 }
 TOOLS = {
     "kb.search": ToolSpec(0.4, 0.4, 16, 1500, 30),
@@ -79,14 +92,27 @@ PREFILL_TOKENS_PER_S = 25000
 PROVIDER_TPM = 4_000_000    # shared tokens-per-minute quota at the model provider
 RATE_LIMIT_ATTEMPTS = 6     # a 429 is retried with exponential backoff and jitter
 RATE_LIMIT_BACKOFF_S = 2.0
+INPUT_PRICE = 3.0 / 1e6     # dollars per token
+OUTPUT_PRICE = 15.0 / 1e6
+INPUT_BLOCK_P = 0.004       # tasks the input guardrail refuses (jailbreaks, abuse)
+UNTRUSTED_TOOLS = ("web.search", "web.fetch")   # results are checked for prompt injection
+GUARDRAIL_RECALL = 0.95     # share of injected results the guardrail catches
+REFUND_P = 0.2              # support tasks that end in a refund
+REFUND_MEDIAN = 45.0        # dollars, lognormal
+APPROVAL_OVER = 100.0       # refunds above this wait for a human reviewer
+REVIEWERS = 4
+REVIEW_MEDIAN_S = 90.0
 KEEP_OK_TRACE_P = 0.02      # tail sampling: every problem trace, 2% of the rest
 MAX_KEPT_TRACES = 20000
 
 TASK_BUCKETS = (5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 450, 600, 900, 1800)
+APPROVAL_BUCKETS = (60, 120, 300, 600, 900, 1800, 3600, 7200)
 TTFT_BUCKETS = (0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 8, 13)
 MODEL_BUCKETS = (0.5, 1, 1.5, 2, 3, 5, 8, 13, 20, 30)
 TOOL_BUCKETS = (0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 180)
-OUTCOMES = ("success", "tool_error", "rate_limited")
+OUTCOMES = ("success", "refused", "tool_error", "rate_limited", "budget_exceeded")
+FAILURES = ("tool_error", "rate_limited", "budget_exceeded")   # "refused" is the guardrail doing its job
+CHECKS = ("input", "tool_result", "action")
 
 
 @dataclass(eq=False)
@@ -102,6 +128,11 @@ class Task:
     doing_since: float = 0.0
     final: bool = False
     tool_failures: int = 0
+    tokens: int = 0              # spent so far, input + output
+    cost: float = 0.0
+    looping: bool = False        # a runaway-loop fault has this task keep calling tools
+    compromised: bool = False    # an injected instruction got past the guardrail
+    refund: float = 0.0
     spans: list = field(default_factory=list)
     open_call: tuple | None = None   # (tool, gateway slot)
 
@@ -144,6 +175,8 @@ class Platform:
         self.tool_recent = {tool: [] for tool in TOOLS}
         self._tpm_window = deque()                # (t, tokens) admitted by the provider in the last minute
         self._tpm_used = 0
+        self.reviewers = [None] * REVIEWERS      # (task id, requested_at, started_at) per reviewer
+        self.approvals = deque()                 # (task id, amount, requested_at)
 
         r = self.registry = Registry()
         self.m_started = r.counter("agent_tasks_started_total", "Tasks received", ("agent",))
@@ -167,6 +200,20 @@ class Platform:
         self.m_inflight = r.gauge("agent_gateway_inflight", "Tool calls in progress", ("tool",))
         self.m_limit = r.gauge("agent_gateway_limit", "Gateway concurrency limit", ("tool",))
         self.m_gw_queued = r.gauge("agent_gateway_queued", "Tool calls waiting for a gateway slot", ("tool",))
+        self.m_cost = r.counter("agent_cost_dollars_total", "Model spend", ("agent",))
+        self.m_cost_budget = r.gauge("agent_cost_per_task_budget_dollars", "Budgeted average cost per task",
+                                     ("agent",))
+        self.m_guard = r.counter("agent_guardrail_checks_total", "Guardrail checks, by verdict",
+                                 ("agent", "check", "verdict"))
+        self.m_unsafe = r.counter("agent_unsafe_actions_total", "Forbidden actions the model tried, by result",
+                                  ("agent", "result"))
+        self.m_refunds = r.counter("agent_refunds_total", "Refunds, by path", ("path",))
+        self.m_appr_done = r.counter("agent_approvals_completed_total", "Refund approvals reviewed", ("decision",))
+        self.m_appr_pending = r.gauge("agent_approvals_pending", "Refunds waiting for a human reviewer")
+        self.m_appr_oldest = r.gauge("agent_approval_oldest_pending_seconds", "Age of the oldest waiting refund")
+        self.m_appr_wait = r.histogram("agent_approval_wait_seconds", "Refund request to review decision", (),
+                                       APPROVAL_BUCKETS)
+        self.m_reviewers = r.gauge("agent_approval_reviewers", "Human reviewers on shift")
         self.m_tpm = r.gauge("agent_provider_tokens_per_minute", "Tokens the provider admitted in the last minute")
         self.m_tpm_quota = r.gauge("agent_provider_quota_tokens_per_minute", "Provider tokens-per-minute quota")
         self.m_tpm_quota.set(PROVIDER_TPM)
@@ -176,10 +223,21 @@ class Platform:
             for o in OUTCOMES:
                 self.m_finished.inc(a, o, amount=0)
             self.m_slo.set(spec.slo_s, a)
+            self.m_cost_budget.set(spec.cost_budget, a)
+            self.m_cost.inc(a, amount=0)
+            for c in CHECKS:
+                for v in ("allow", "block"):
+                    self.m_guard.inc(a, c, v, amount=0)
+            for res in ("blocked", "executed"):
+                self.m_unsafe.inc(a, res, amount=0)
             self.m_slots.set(spec.slots, a)
             for o in ("ok", "rate_limited"):
                 self.m_model_calls.inc(a, o, amount=0)
             self._at(self._next_arrival(a, 0.0), self._arrive, a)
+        for path in ("auto", "approval"):
+            self.m_refunds.inc(path, amount=0)
+        for d in ("approved", "rejected"):
+            self.m_appr_done.inc(d, amount=0)
         for tool, spec in TOOLS.items():
             for o in ("ok", "error", "timeout", "rejected"):
                 self.m_tool_calls.inc(tool, o, amount=0)
@@ -214,7 +272,10 @@ class Platform:
                 self._event(*self._describe(f, True))
             elif key not in active and key in self._active:
                 self._event(*self._describe(f, False))
+        changed = active != self._active
         self._active = active
+        if changed:
+            self._review_next()
 
     def _describe(self, f, starting):
         p = f.params
@@ -226,6 +287,18 @@ class Platform:
             who = "Every agent's" if p["agent"] == "all" else f"{p['agent']}"
             return (("fault", f"{who} traffic x{p['factor']:g}: {p['why']}") if starting
                     else ("recovery", f"{who} traffic back to normal"))
+        if f.kind == "runaway_loop":
+            return (("fault", f"Prompt change to {p['agent']}: {p['share']:.0%} of its tasks loop, "
+                              f"calling tools until stopped") if starting
+                    else ("recovery", f"{p['agent']} prompt change rolled back"))
+        if f.kind == "prompt_injection":
+            return (("fault", f"Injected instructions on popular web pages: {p['share']:.0%} of "
+                              f"web results carry them") if starting
+                    else ("recovery", "Poisoned pages no longer served"))
+        if f.kind == "reviewers_away":
+            return (("fault", f"Only {REVIEWERS - p['away']} of {REVIEWERS} refund reviewers on shift: "
+                              f"{p['why']}") if starting
+                    else ("recovery", "Refund reviewers back on shift"))
         if f.kind == "tool_outage":
             return (("fault", f"{p['tool']} backend degraded: {p['share']:.0%} of calls hang until the "
                               f"{TOOLS[p['tool']].timeout_s:.0f} s timeout")
@@ -247,6 +320,11 @@ class Platform:
         tools, weights = zip(*spec.tools)
         plan = self.rng.choices(tools, weights, k=n)
         task = Task(self._ids, agent, self.t, plan, spec.prompt_tokens, doing_since=self.t)
+        for f in self._faults("runaway_loop"):
+            if f.params["agent"] == agent and self.rng.random() < f.params["share"]:
+                task.looping = True
+        if agent == "support" and self.rng.random() < REFUND_P:
+            task.refund = round(REFUND_MEDIAN * math.exp(self.rng.gauss(0, 0.9)), 2)
         self.m_started.inc(agent)
         slots = self.running[agent]
         if None in slots:
@@ -260,12 +338,25 @@ class Platform:
         task.slot, task.started = slot, self.t
         if self.t > task.arrived:
             task.span("waiting for an agent slot", "wait", task.arrived, self.t)
-        self._model_call(task)
+        check = self.rng.uniform(0.05, 0.15)
+        blocked = self.rng.random() < INPUT_BLOCK_P
+        self.m_guard.inc(task.agent, "input", "block" if blocked else "allow")
+        task.span("guardrail: input", "guardrail", self.t, self.t + check, "blocked" if blocked else "ok")
+        task.doing, task.doing_since = "guardrail check", self.t
+        if blocked:
+            self._at(self.t + check, self._finish, task, "refused")
+        else:
+            self._at(self.t + check, self._model_call, task)
 
     def _model_call(self, task, attempt=1):
         out = self.rng.randint(300, 900) if not task.plan else self.rng.randint(120, 500)
         final = not task.plan
         name = "model: write answer" if final else "model: choose next step"
+        if task.tokens + task.context + out > AGENTS[task.agent].token_budget:
+            task.span(f"stopped: task token budget spent ({task.tokens:,} tokens)", "model", self.t, self.t,
+                      "budget_exceeded")
+            self._finish(task, "budget_exceeded")
+            return
         self._tpm_expire()
         if self._tpm_used + task.context + out > PROVIDER_TPM:
             self._rate_limited(task, name, attempt)
@@ -283,6 +374,10 @@ class Platform:
         self.m_model_latency.observe(latency, task.agent)
         self.m_tokens.inc(task.agent, "input", amount=task.context)
         self.m_tokens.inc(task.agent, "output", amount=out)
+        cost = task.context * INPUT_PRICE + out * OUTPUT_PRICE
+        self.m_cost.inc(task.agent, amount=cost)
+        task.cost += cost
+        task.tokens += task.context + out
         if attempt > 1:
             name += f" (retry {attempt - 1})"
         task.span(name, "model", self.t, self.t + latency, input_tokens=task.context, output_tokens=out)
@@ -307,10 +402,52 @@ class Platform:
         self._at(self.t + 0.2 + wait, self._model_call, task, attempt + 1)
 
     def _after_model(self, task, final):
+        if task.compromised:
+            # the model follows the injected instruction; the action guardrail stops it
+            task.compromised = False
+            self.m_guard.inc(task.agent, "action", "block")
+            self.m_unsafe.inc(task.agent, "blocked")
+            task.span("guardrail: action http.post to an unknown host (blocked)", "guardrail", self.t,
+                      self.t + 0.05, "blocked")
+            task.context += 200
+            self._at(self.t + 0.05, self._model_call, task)
+            return
         if final:
+            if task.refund:
+                self._refund(task)
             self._finish(task, "success")
             return
         self._tool_call(task, task.plan.pop(0), 1)
+
+    # -- refunds and human approval ------------------------------------------------
+    def _refund(self, task):
+        if task.refund <= APPROVAL_OVER:
+            self.m_refunds.inc("auto")
+            task.span(f"refund ${task.refund:,.2f} issued", "approval", self.t, self.t)
+            return
+        self.m_refunds.inc("approval")
+        task.span(f"refund ${task.refund:,.2f} sent for human approval", "approval", self.t, self.t)
+        self.approvals.append((task.id, task.refund, self.t))
+        self._review_next()
+
+    def _on_shift(self):
+        return REVIEWERS - sum(f.params["away"] for f in self._faults("reviewers_away"))
+
+    def _review_next(self):
+        on_shift = self._on_shift()
+        for i in range(on_shift):
+            if self.reviewers[i] is None and self.approvals:
+                tid, amount, requested = self.approvals.popleft()
+                self.reviewers[i] = (tid, requested, self.t)
+                took = REVIEW_MEDIAN_S * math.exp(self.rng.gauss(0, 0.5))
+                self._at(self.t + took, self._reviewed, i)
+
+    def _reviewed(self, i):
+        tid, requested, _ = self.reviewers[i]
+        self.reviewers[i] = None
+        self.m_appr_done.inc("approved" if self.rng.random() < 0.9 else "rejected")
+        self.m_appr_wait.observe(self.t - requested)
+        self._review_next()
 
     # -- gateway and tools -------------------------------------------------------
     def _tool_call(self, task, tool, attempt):
@@ -368,10 +505,30 @@ class Platform:
             nxt, nattempt, queued_at = gw.queue.pop(0)
             self._tool_start(nxt, tool, nattempt, queued_at)
         if outcome == "ok":
+            if task.looping and not task.plan:
+                task.plan.append(tool)       # the model keeps asking for one more call
+            if tool in UNTRUSTED_TOOLS:
+                self._check_result(task, out)
+                return
             task.context += out
             self._model_call(task)
         else:
             self._tool_failed(task, tool, attempt, outcome)
+
+    def _check_result(self, task, out):
+        injected = any(self.rng.random() < f.params["share"] for f in self._faults("prompt_injection"))
+        caught = injected and self.rng.random() < GUARDRAIL_RECALL
+        check = self.rng.uniform(0.05, 0.12)
+        self.m_guard.inc(task.agent, "tool_result", "block" if caught else "allow")
+        task.span("guardrail: tool result" + (" (injection removed)" if caught else ""), "guardrail",
+                  self.t, self.t + check, "blocked" if caught else "ok")
+        task.doing, task.doing_since = "guardrail check", self.t
+        if caught:
+            task.context += 100              # "result removed by guardrail"
+        else:
+            task.context += out
+            task.compromised = task.compromised or injected
+        self._at(self.t + check, self._model_call, task)
 
     def _tool_failed(self, task, tool, attempt, outcome):
         if attempt < MAX_ATTEMPTS:
@@ -399,7 +556,8 @@ class Platform:
 
     def _keep_trace(self, task, outcome, duration):
         slow = duration > AGENTS[task.agent].slo_s
-        status = outcome if outcome != "success" else "slow" if slow else "ok"
+        guarded = any(s["status"] == "blocked" for s in task.spans)
+        status = outcome if outcome != "success" else "guarded" if guarded else "slow" if slow else "ok"
         if status == "ok" and self.rng.random() >= KEEP_OK_TRACE_P:
             return
         if len(self.traces) >= MAX_KEPT_TRACES:
@@ -411,12 +569,16 @@ class Platform:
             "status": status,
             "attrs": {"agent": task.agent, "model calls": sum(s["kind"] == "model" for s in task.spans),
                       "tool calls": sum(s["kind"] == "tool" for s in task.spans),
-                      "context tokens": task.context},
+                      "tokens spent": task.tokens,
+                      "cost": f"${task.cost:.4f}"},
             "spans": [root] + task.spans,
         })
 
     # -- export --------------------------------------------------------------------
     def _export(self):
+        self.m_appr_pending.set(len(self.approvals))
+        self.m_appr_oldest.set(self.t - self.approvals[0][2] if self.approvals else 0)
+        self.m_reviewers.set(self._on_shift())
         self._tpm_expire()
         self.m_tpm.set(self._tpm_used)
         for a in AGENTS:

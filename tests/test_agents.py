@@ -22,6 +22,7 @@ from factory_core.promql import query_range  # noqa: E402
 from sim import agents  # noqa: E402
 
 ADAPTER = load_adapter(ADAPTER_DIR)
+FAILED = 'outcome=~"' + "|".join(agents.FAILURES) + '"'
 META_ALERTS = {"CardinalityCapTripped"}  # pipeline health, not a domain fault
 
 # scenario -> (alert, labels) pairs that must fire; nothing else may (seed 42)
@@ -30,7 +31,8 @@ EXPECTED = {
     # hung orders.lookup calls time out and hold gateway slots, so healthy calls queue and are
     # rejected; support retries, then some tasks give up
     "tool_outage": {("ToolErrorRateHigh", "tool=orders.lookup"), ("GatewaySaturated", "tool=orders.lookup"),
-                    ("TaskFailureRateHigh", "agent=support"), ("TaskLatencySLOBreached", "agent=support")},
+                    ("TaskFailureRateHigh", "agent=support"), ("TaskLatencySLOBreached", "agent=support"),
+                    ("TasksQueueing", "agent=support")},
     # slower model calls slow every task; nothing fails
     "provider_slowdown": {("ModelTTFTHigh", ""), ("TaskLatencySLOBreached", "agent=support"),
                           ("TaskLatencySLOBreached", "agent=analytics")},
@@ -40,7 +42,14 @@ EXPECTED = {
                       ("ModelCallsRateLimited", "agent=support"), ("ModelCallsRateLimited", "agent=research"),
                       ("ModelCallsRateLimited", "agent=coding"), ("ModelCallsRateLimited", "agent=analytics"),
                       ("TaskFailureRateHigh", "agent=research"), ("TaskFailureRateHigh", "agent=coding"),
-                      ("TasksQueueing", "agent=research"), ("TasksQueueing", "agent=coding")},
+                      ("TasksQueueing", "agent=support"), ("TasksQueueing", "agent=coding")},
+    # looping tasks spend their whole token budget and are stopped; the cost per task goes over budget
+    "runaway_loop": {("TokenBudgetExceeded", "agent=analytics"), ("TaskFailureRateHigh", "agent=analytics"),
+                     ("CostPerTaskHigh", "agent=analytics")},
+    # the result guardrail removes most injections; the action guardrail blocks what gets past it
+    "prompt_injection": {("GuardrailBlocksSpike", "agent=research,check=tool_result"),
+                         ("UnsafeActionAttempted", "agent=research")},
+    "approval_backlog": {("ApprovalBacklog", "")},
 }
 
 _runs = {}
@@ -80,7 +89,7 @@ class FaultInjectionTest(unittest.TestCase):
     def test_failures_stop_after_the_outage(self):
         r = run("tool_outage")
         end = next(e["t"] for e in r.events if e["kind"] == "recovery")
-        expr = 'sum(rate(agent_tasks_finished_total{outcome!="success"}[10m]))'
+        expr = f"sum(rate(agent_tasks_finished_total{{{FAILED}}}[10m]))"
         after = series(r, expr, end + 900, r.end)[0]["values"]
         self.assertTrue(all(v == 0 for v in after if v is not None))
 
@@ -145,13 +154,14 @@ class ProviderTest(unittest.TestCase):
     def test_slowdown_delays_tasks_without_failing_them(self):
         r = run("provider_slowdown")
         for a in agents.AGENTS:
-            self.assertEqual(sum(r.model.m_finished.get(a, o) for o in agents.OUTCOMES if o != "success"), 0)
+            self.assertEqual(sum(r.model.m_finished.get(a, o) for o in agents.FAILURES), 0)
 
     def test_normal_day_leaves_quota_headroom(self):
         for seed in (42, 1):
             r = run("normal", seed)
-            peak = max(v for v in series(r, "agent_provider_tokens_per_minute", 0, r.end)[0]["values"] if v)
-            self.assertLess(peak, 0.8 * agents.PROVIDER_TPM)
+            used = sorted(v for v in series(r, "agent_provider_tokens_per_minute", 0, r.end)[0]["values"] if v)
+            self.assertLess(used[int(len(used) * 0.99)], 0.7 * agents.PROVIDER_TPM)
+            self.assertLess(used[-1], 0.9 * agents.PROVIDER_TPM)     # single-minute bursts stay under the alert
 
     def test_rate_limited_tasks_show_every_attempt(self):
         r = run("traffic_spike")
@@ -162,6 +172,52 @@ class ProviderTest(unittest.TestCase):
         # exponential backoff with 0.5-1.5x jitter: 2+4+8+16+32 s, at least half of it
         min_wait = 0.5 * agents.RATE_LIMIT_BACKOFF_S * (2 ** (agents.RATE_LIMIT_ATTEMPTS - 1) - 1)
         self.assertGreaterEqual(last[-1]["start"] - last[0]["start"], min_wait)
+
+
+class SafetyAndCostTest(unittest.TestCase):
+    def test_no_unsafe_action_is_ever_executed(self):
+        for scenario in EXPECTED:
+            m = run(scenario).model
+            with self.subTest(scenario=scenario):
+                self.assertEqual(sum(m.m_unsafe.get(a, "executed") for a in agents.AGENTS), 0)
+
+    def test_guardrail_catches_most_injections(self):
+        m = run("prompt_injection").model
+        caught = m.m_guard.get("research", "tool_result", "block")
+        missed = m.m_unsafe.get("research", "blocked")
+        self.assertGreater(caught, 100)
+        self.assertAlmostEqual(caught / (caught + missed), agents.GUARDRAIL_RECALL, delta=0.03)
+
+    def test_no_task_spends_more_than_its_budget(self):
+        r = run("runaway_loop")
+        self.assertGreater(r.model.m_finished.get("analytics", "budget_exceeded"), 50)
+        for tr in r.traces:
+            self.assertLessEqual(tr["attrs"]["tokens spent"], agents.AGENTS[tr["attrs"]["agent"]].token_budget)
+
+    def test_normal_day_stays_within_cost_budgets(self):
+        r = run("normal")
+        expr = ("sum by (agent) (increase(agent_cost_dollars_total[1d])) / "
+                "sum by (agent) (increase(agent_tasks_finished_total[1d]))")
+        for s in series(r, expr, r.end, r.end):
+            with self.subTest(agent=s["labels"]["agent"]):
+                self.assertLess(s["values"][-1], agents.AGENTS[s["labels"]["agent"]].cost_budget)
+
+    def test_only_refunds_over_the_limit_wait_for_a_person(self):
+        r = run("approval_backlog")
+        m = r.model
+        sent = [s for tr in r.traces for s in tr["spans"] if s["kind"] == "approval"]
+        for s in sent:
+            amount = float(s["name"].split("$")[1].split()[0].replace(",", ""))
+            self.assertEqual("human approval" in s["name"], amount > agents.APPROVAL_OVER)
+        self.assertEqual(m.m_refunds.get("approval"),
+                         sum(m.m_appr_done._children.values()) + len(m.approvals) + sum(x is not None for x in m.reviewers))
+
+    def test_backlog_clears_after_reviewers_return(self):
+        r = run("approval_backlog")
+        back = next(e["t"] for e in r.events if e["kind"] == "recovery")
+        ages = series(r, "agent_approval_oldest_pending_seconds", back, r.end)[0]["values"]
+        self.assertGreater(max(ages[:5]), 3600)
+        self.assertLess(max(ages[90:]), 600)     # cleared within 90 min
 
 
 class TraceTest(unittest.TestCase):
@@ -204,8 +260,10 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(len(kept_problems), 400)
         self.assertTrue({tr["id"] for tr in kept_problems} <= {tr["id"] for tr in problems})
         # ...so it keeps a sample spread across the whole incident
-        self.assertLess(kept_problems[0]["t"] - problems[0]["t"], 60)
-        self.assertLess(problems[-1]["t"] - kept_problems[-1]["t"], 60)
+        span = problems[-1]["t"] - problems[0]["t"]
+        self.assertGreater(kept_problems[-1]["t"] - kept_problems[0]["t"], 0.95 * span)
+        during = [tr for tr in kept_problems if tr["status"] == "tool_error"]
+        self.assertGreater(len(during), 100)            # the outage itself is well represented
 
     def test_every_span_status_and_kind_is_described(self):
         meta = ADAPTER.trace_meta()

@@ -6,14 +6,15 @@ from factory_core.alerts import AlertRule
 from sim import agents
 from sim.scenarios import scenarios as _scenarios
 
+FAILED = 'outcome=~"' + "|".join(agents.FAILURES) + '"'
 STARTED = "sum(rate(agent_tasks_started_total[5m])) * 60"
 FINISHED = "sum(rate(agent_tasks_finished_total[5m])) * 60"
 P95_BY_AGENT = "histogram_quantile(0.95, sum by (agent, le) (rate(agent_task_duration_seconds_bucket[10m])))"
 P95_VS_SLO = f"{P95_BY_AGENT} / max by (agent) (agent_task_duration_slo_seconds)"
-FAILED_BY_AGENT = 'sum by (agent) (rate(agent_tasks_finished_total{outcome!="success"}[10m]))'
+FAILED_BY_AGENT = f"sum by (agent) (rate(agent_tasks_finished_total{{{FAILED}}}[10m]))"
 DONE_BY_AGENT = "sum by (agent) (rate(agent_tasks_finished_total[10m]))"
-TASK_FAIL_RATIO = ('sum(rate(agent_tasks_finished_total{outcome!="success"}[10m])) / '
-                   'sum(rate(agent_tasks_finished_total[10m]))')
+TASK_FAIL_RATIO = (f"sum(rate(agent_tasks_finished_total{{{FAILED}}}[10m])) / "
+                   "sum(rate(agent_tasks_finished_total[10m]))")
 TOOL_BAD = 'sum by (tool) (rate(agent_tool_calls_total{outcome!="ok"}[5m]))'
 TOOL_ALL = "sum by (tool) (rate(agent_tool_calls_total[5m]))"
 TOOL_FAIL_RATIO = ('sum(rate(agent_tool_calls_total{outcome!="ok"}[5m])) / '
@@ -22,6 +23,11 @@ QUOTA_USE = "agent_provider_tokens_per_minute / agent_provider_quota_tokens_per_
 RATE_LIMITED = ('sum by (agent) (rate(agent_model_calls_total{outcome="rate_limited"}[5m])) / '
                 'sum by (agent) (rate(agent_model_calls_total[5m]))')
 TTFT_P95 = "histogram_quantile(0.95, sum by (le) (rate(agent_model_ttft_seconds_bucket[5m])))"
+# an hour, so a handful of tasks at night can't swing the average
+COST_PER_TASK = ("sum by (agent) (rate(agent_cost_dollars_total[1h])) / "
+                 "sum by (agent) (rate(agent_tasks_finished_total[1h]))")
+GUARD_BLOCKS = ('sum by (agent, check) '
+                '(increase(agent_guardrail_checks_total{verdict="block",check!="action"}[10m]))')
 GATEWAY_USE = "agent_gateway_inflight / agent_gateway_limit"
 SLOT_USE = "agent_tasks_running / agent_task_slots"
 
@@ -36,7 +42,7 @@ class AgentPlatformAdapter(Adapter):
     title = "AI Agent Observability"
     tagline = ("A simulated AI agent platform: four agents answer tasks by calling a model and calling tools "
                "through a gateway, watched through golden signals, task traces and alerts.")
-    default_scenario = "traffic_spike"
+    default_scenario = "prompt_injection"
     topology_interval_s = 300
     cardinality_caps = {}
 
@@ -66,7 +72,26 @@ class AgentPlatformAdapter(Adapter):
             ]),
             Panel("outcomes", "Failed tasks by agent", "breakdown", "per_min", [
                 Query("{agent} {outcome}",
-                      'sum by (agent, outcome) (rate(agent_tasks_finished_total{outcome!="success"}[10m])) * 60'),
+                      f"sum by (agent, outcome) (rate(agent_tasks_finished_total{{{FAILED}}}[10m])) * 60"),
+            ]),
+            Panel("cost_per_task", "Cost per task (last hour) / budget", "breakdown", "ratio", [
+                Query("{agent}", f"{COST_PER_TASK} / max by (agent) (agent_cost_per_task_budget_dollars)"),
+            ]),
+            Panel("spend", "Model spend per hour", "breakdown", "count", [
+                Query("{agent}", "sum by (agent) (rate(agent_cost_dollars_total[15m])) * 3600"),
+            ]),
+            Panel("guardrails", "Guardrail blocks per minute", "breakdown", "per_min", [
+                Query("{check}", 'sum by (check) (rate(agent_guardrail_checks_total{verdict="block"}[5m])) * 60'),
+            ]),
+            Panel("unsafe", "Forbidden actions the model tried", "breakdown", "count", [
+                Query("{result}", "sum by (result) (increase(agent_unsafe_actions_total[10m]))"),
+            ]),
+            Panel("approvals", "Refunds waiting for a human reviewer", "breakdown", "count", [
+                Query("Waiting", "agent_approvals_pending"),
+                Query("Reviewers on shift", "agent_approval_reviewers"),
+            ]),
+            Panel("approval_age", "Oldest waiting refund", "breakdown", "seconds", [
+                Query("Age", "agent_approval_oldest_pending_seconds"),
             ]),
             Panel("tool_errors", "Failed tool calls by tool", "breakdown", "per_min", [
                 Query("{tool}", f"{TOOL_BAD} * 60"),
@@ -129,6 +154,22 @@ class AgentPlatformAdapter(Adapter):
                       "Tasks waiting for a free agent slot for 5 m", "saturation", "count"),
             AlertRule("GatewaySaturated", "max by (tool) (agent_gateway_queued)", ">", 0, 5 * 60, "warning",
                       "Tool calls waiting at a full gateway limit for 5 m", "saturation", "count"),
+            AlertRule("TokenBudgetExceeded",
+                      'sum by (agent) (increase(agent_tasks_finished_total{outcome="budget_exceeded"}[10m]))',
+                      ">", 2, 0, "warning", "Tasks stopped for spending their whole token budget (more than 2 in 10 m)",
+                      "errors", "count"),
+            AlertRule("CostPerTaskHigh", f"{COST_PER_TASK} / max by (agent) (agent_cost_per_task_budget_dollars)",
+                      ">", 1, 10 * 60, "warning",
+                      "An agent's average cost per task over the last hour above its budget for 10 m",
+                      "errors", "ratio"),
+            AlertRule("GuardrailBlocksSpike", GUARD_BLOCKS, ">", 10, 5 * 60, "warning",
+                      "More than 10 of an agent's inputs or tool results blocked by a guardrail in 10 m, for 5 m",
+                      "errors", "count"),
+            AlertRule("UnsafeActionAttempted", "sum by (agent) (increase(agent_unsafe_actions_total[10m]))",
+                      ">", 0, 0, "critical",
+                      "The model tried a forbidden action (the action guardrail blocked it)", "errors", "count"),
+            AlertRule("ApprovalBacklog", "agent_approval_oldest_pending_seconds", ">", 900, 5 * 60, "warning",
+                      "A refund waiting more than 15 m for a human reviewer", "latency", "seconds"),
             AlertRule("CardinalityCapTripped",
                       "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m]))", ">", 0, 0,
                       "warning", "A metric exceeded its label-cardinality budget; new series dropped",
@@ -173,6 +214,18 @@ class AgentPlatformAdapter(Adapter):
                                   "tag": f"{task.agent} task {task.id}", "category": "tool call"})
             groups.append({"id": tool, "label": tool, "section": "gateway slots", "status": status,
                            "cells": cells})
+        cells = []
+        for i, r in enumerate(m.reviewers):
+            if r is None:
+                cells.append({"id": f"reviewer-{i + 1}", "values": {}, "tag": None,
+                              "category": None if i < m._on_shift() else "off shift"})
+            else:
+                tid, requested, _ = r
+                cells.append({"id": f"reviewer-{i + 1}", "values": {"elapsed": round((now - requested) / 900, 3)},
+                              "tag": f"support task {tid}", "category": "reviewing a refund"})
+        status = "backlogged" if m.approvals and now - m.approvals[0][2] > 900 else "ok"
+        groups.append({"id": "reviewers", "label": f"reviewers ({len(m.approvals)} waiting)",
+                       "section": "people", "status": status, "cells": cells})
         return {"layout": "grid", "groups": groups}
 
     def topology_meta(self):
@@ -181,10 +234,11 @@ class AgentPlatformAdapter(Adapter):
             "tag_noun": "task", "category_noun": "doing",
             "modes": [
                 {"id": "doing", "label": "Activity", "kind": "categorical",
-                 "categories": ["model call", "tool call", "waiting for the gateway", "waiting to retry"]},
+                 "categories": ["model call", "tool call", "guardrail check", "waiting for the gateway",
+                                "waiting to retry", "reviewing a refund", "off shift"]},
                 {"id": "elapsed", "label": "Elapsed vs target", "kind": "sequential", "value": "elapsed",
                  "ramp": "orange", "min": 0, "max": 2, "format": "percent", "mark": 1,
-                 "mark_label": "task over its target, or tool call at its timeout"},
+                 "mark_label": "task over its target, tool call at its timeout, refund waiting 15 min"},
             ],
             "statuses": {
                 "ok": {"label": "Healthy", "level": "good"},
@@ -192,6 +246,7 @@ class AgentPlatformAdapter(Adapter):
                 "saturated": {"label": "At limit", "level": "warning"},
                 "erroring": {"label": "Erroring", "level": "critical"},
                 "failing": {"label": "Tasks failing", "level": "critical"},
+                "backlogged": {"label": "Backlogged", "level": "warning"},
             },
         }
 
@@ -206,10 +261,15 @@ class AgentPlatformAdapter(Adapter):
                             "gateway, and retries. Every failed or slow task is kept, plus 2% of the rest."),
             "kinds": [{"id": "task", "label": "Task"}, {"id": "model", "label": "Model call"},
                       {"id": "tool", "label": "Tool call"}, {"id": "gateway", "label": "Gateway wait"},
+                      {"id": "guardrail", "label": "Guardrail"}, {"id": "approval", "label": "Refund"},
                       {"id": "wait", "label": "Waiting for a slot"}],
             "statuses": {
                 "ok": {"label": "OK", "level": "good"},
                 "slow": {"label": "Over target", "level": "warning"},
+                "guarded": {"label": "Guardrail blocked something", "level": "warning"},
+                "blocked": {"label": "Blocked", "level": "warning"},
+                "refused": {"label": "Refused by input guardrail", "level": "warning"},
+                "budget_exceeded": {"label": "Stopped: token budget", "level": "critical"},
                 "error": {"label": "Tool error", "level": "warning"},
                 "timeout": {"label": "Timed out", "level": "critical"},
                 "rejected": {"label": "Rejected at gateway", "level": "critical"},
@@ -224,13 +284,17 @@ class AgentPlatformAdapter(Adapter):
         ok = sum(m.m_finished.get(a, "success") for a in agents.AGENTS)
         tools = sum(m.m_tool_calls._children.values())
         tokens = sum(m.m_tokens._children.values())
+        cost = sum(m.m_cost.get(a) for a in agents.AGENTS)
+        blocks = sum(v for k, v in m.m_guard._children.items() if k[2] == "block")
         return [
             {"label": "Tasks finished", "value": int(done), "unit": "count",
              "note": f"{ok / done:.1%} answered" if done else ""},
             {"label": "Tool calls", "value": int(tools), "unit": "count",
              "note": f"{len(agents.TOOLS)} tools behind one gateway"},
             {"label": "Model tokens", "value": int(tokens), "unit": "count",
-             "note": f"{len(agents.AGENTS)} agents"},
+             "note": f"${cost:,.0f} at ${agents.INPUT_PRICE * 1e6:g} / ${agents.OUTPUT_PRICE * 1e6:g} per M in / out"},
+            {"label": "Guardrail blocks", "value": int(blocks), "unit": "count",
+             "note": f"{int(sum(m.m_unsafe.get(a, 'executed') for a in agents.AGENTS))} unsafe actions executed"},
         ]
 
 

@@ -56,6 +56,18 @@ def SURGE(start, end, agent="all", factor=3, why="launch day"):
     return Fault("agent_surge", start, end, {"agent": agent, "factor": factor, "why": why})
 
 
+def LOOP(start, end, agent="analytics", share=0.5):
+    return Fault("runaway_loop", start, end, {"agent": agent, "share": share})
+
+
+def INJECTION(start, end, share=0.25):
+    return Fault("prompt_injection", start, end, {"share": share})
+
+
+def AWAY(start, end, away=4, why="the review tool is down"):
+    return Fault("reviewers_away", start, end, {"away": away, "why": why})
+
+
 def scenarios() -> dict:
     day = _window(DIURNAL, 9, 6)     # 6 h scenarios run 09:00-15:00 traffic
     return {
@@ -75,4 +87,17 @@ def scenarios() -> dict:
                              "the agents go over the provider's tokens-per-minute quota; model calls get 429s "
                              "and retry, tasks slow down, and slots fill.",
             6 * H, day, [SURGE(120 * M, 180 * M)]),
+        "runaway_loop": Scenario(
+            "runaway_loop", "6 h: a prompt change at 02:00 makes half of analytics tasks loop, querying again and "
+                            "again; each runs until its token budget stops it. Rolled back at 03:00.",
+            6 * H, day, [LOOP(120 * M, 180 * M)]),
+        "prompt_injection": Scenario(
+            "prompt_injection", "6 h: from 02:00 to 03:00 a quarter of web results carry injected instructions. "
+                                "The result guardrail removes most; the few it misses make the model try to "
+                                "post data to an unknown host, which the action guardrail blocks.",
+            6 * H, day, [INJECTION(120 * M, 180 * M)]),
+        "approval_backlog": Scenario(
+            "approval_backlog", "6 h: the refund review tool is down from 02:00 to 03:30, so no reviewer can work "
+                                "the queue. Refunds over $100 pile up; reviewers clear the backlog after.",
+            6 * H, day, [AWAY(120 * M, 210 * M)]),
     }
