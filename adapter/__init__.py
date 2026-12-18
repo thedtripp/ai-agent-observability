@@ -1,0 +1,210 @@
+"""AI agent platform adapter: golden signals, alerts, topology and task traces."""
+
+from factory_core.adapter import Adapter, Panel, Query
+from factory_core.alerts import AlertRule
+
+from sim import agents
+from sim.scenarios import scenarios as _scenarios
+
+STARTED = "sum(rate(agent_tasks_started_total[5m])) * 60"
+FINISHED = "sum(rate(agent_tasks_finished_total[5m])) * 60"
+P95_BY_AGENT = "histogram_quantile(0.95, sum by (agent, le) (rate(agent_task_duration_seconds_bucket[10m])))"
+P95_VS_SLO = f"{P95_BY_AGENT} / max by (agent) (agent_task_duration_slo_seconds)"
+FAILED_BY_AGENT = 'sum by (agent) (rate(agent_tasks_finished_total{outcome!="success"}[10m]))'
+DONE_BY_AGENT = "sum by (agent) (rate(agent_tasks_finished_total[10m]))"
+TASK_FAIL_RATIO = ('sum(rate(agent_tasks_finished_total{outcome!="success"}[10m])) / '
+                   'sum(rate(agent_tasks_finished_total[10m]))')
+TOOL_BAD = 'sum by (tool) (rate(agent_tool_calls_total{outcome!="ok"}[5m]))'
+TOOL_ALL = "sum by (tool) (rate(agent_tool_calls_total[5m]))"
+TOOL_FAIL_RATIO = ('sum(rate(agent_tool_calls_total{outcome!="ok"}[5m])) / '
+                   'sum(rate(agent_tool_calls_total[5m]))')
+GATEWAY_USE = "agent_gateway_inflight / agent_gateway_limit"
+SLOT_USE = "agent_tasks_running / agent_task_slots"
+
+
+def _status(recent, now, window):
+    seen = [ok for t, ok in recent if t > now - window]
+    return len(seen) >= 10 and seen.count(False) / len(seen) > 0.05
+
+
+class AgentPlatformAdapter(Adapter):
+    name = "agent_platform"
+    title = "AI Agent Observability"
+    tagline = ("A simulated AI agent platform: four agents answer tasks by calling a model and calling tools "
+               "through a gateway, watched through golden signals, task traces and alerts.")
+    default_scenario = "tool_outage"
+    topology_interval_s = 300
+    cardinality_caps = {}
+
+    def scenarios(self):
+        return _scenarios()
+
+    def build_model(self, scenario, seed):
+        return agents.Platform(scenario, seed)
+
+    def panels(self):
+        return [
+            Panel("throughput", "Task throughput", "throughput", "per_min", [
+                Query("Started", STARTED),
+                Query("Finished", FINISHED),
+            ]),
+            Panel("latency", "Task duration p95 / target", "latency", "ratio", [
+                Query("{agent}", P95_VS_SLO),
+            ]),
+            Panel("saturation", "Agent slots and gateway limits in use", "saturation", "ratio", [
+                Query("{agent} slots", f"max by (agent) ({SLOT_USE})"),
+                Query("Busiest tool", f"max({GATEWAY_USE})"),
+            ], y_max=1),
+            Panel("errors", "Error ratios", "errors", "ratio", [
+                Query("Tasks failed", TASK_FAIL_RATIO),
+                Query("Tool calls failed", TOOL_FAIL_RATIO),
+            ]),
+            Panel("outcomes", "Failed tasks by agent", "breakdown", "per_min", [
+                Query("{agent} {outcome}",
+                      'sum by (agent, outcome) (rate(agent_tasks_finished_total{outcome!="success"}[10m])) * 60'),
+            ]),
+            Panel("tool_errors", "Failed tool calls by tool", "breakdown", "per_min", [
+                Query("{tool}", f"{TOOL_BAD} * 60"),
+            ]),
+            Panel("tool_outcomes", "Failed tool calls by outcome", "breakdown", "per_min", [
+                Query("{outcome}", 'sum by (outcome) (rate(agent_tool_calls_total{outcome!="ok"}[5m])) * 60'),
+            ]),
+            Panel("tool_latency", "Tool call latency p95", "breakdown", "seconds", [
+                Query("{tool}",
+                      "histogram_quantile(0.95, sum by (tool, le) (rate(agent_tool_latency_seconds_bucket[5m])))"),
+            ]),
+            Panel("gateway", "Gateway limit in use by tool", "breakdown", "ratio", [
+                Query("{tool}", GATEWAY_USE),
+            ], y_max=1),
+            Panel("model_latency", "Model call latency p95", "breakdown", "seconds", [
+                Query("{agent}",
+                      "histogram_quantile(0.95, sum by (agent, le) (rate(agent_model_latency_seconds_bucket[5m])))"),
+            ]),
+            Panel("tokens", "Model tokens per second", "breakdown", "per_second", [
+                Query("{direction}", "sum by (direction) (rate(agent_tokens_total[5m]))"),
+            ]),
+            Panel("waiting", "Tasks waiting for an agent slot", "breakdown", "count", [
+                Query("{agent}", "sum by (agent) (agent_tasks_waiting)"),
+            ]),
+            Panel("ingest_series", "Stored series", "ingestion", "count", [
+                Query("Series", "factory_tsdb_series"),
+            ]),
+            Panel("ingest_drops", "Samples dropped by cardinality cap", "ingestion", "per_min", [
+                Query("{metric}", "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m])) * 60"),
+            ]),
+        ]
+
+    def alert_rules(self):
+        return [
+            AlertRule("TaskFailureRateHigh", f"{FAILED_BY_AGENT} / {DONE_BY_AGENT}", ">", 0.05, 10 * 60, "critical",
+                      "More than 5% of an agent's tasks ending without an answer for 10 m", "errors", "ratio"),
+            AlertRule("TaskLatencySLOBreached", P95_VS_SLO, ">", 1, 10 * 60, "critical",
+                      "An agent's p95 task duration over its target for 10 m", "latency", "ratio"),
+            # the floor (6 calls a minute) keeps one unlucky call at night from reading as 50% errors
+            AlertRule("ToolErrorRateHigh", f"{TOOL_BAD} / clamp_min({TOOL_ALL}, 0.1)", ">", 0.05, 5 * 60, "warning",
+                      "More than 5% of a busy tool's calls failing for 5 m", "errors", "ratio"),
+            AlertRule("CardinalityCapTripped",
+                      "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m]))", ">", 0, 0,
+                      "warning", "A metric exceeded its label-cardinality budget; new series dropped",
+                      "ingestion", "per_second"),
+        ]
+
+    # -- topology ----------------------------------------------------------------
+    def topology(self, m):
+        now = m.t
+        groups = []
+        for a, spec in agents.AGENTS.items():
+            status = "failing" if _status(m.recent[a], now, 600) else "queueing" if m.waiting[a] else "ok"
+            slots = m.running[a]
+            for r in range(spec.slots // agents.REPLICA_SLOTS):
+                cells = []
+                for i in range(r * agents.REPLICA_SLOTS, (r + 1) * agents.REPLICA_SLOTS):
+                    task = slots[i]
+                    if task is None:
+                        cells.append({"id": f"{a}-{r}/{i % agents.REPLICA_SLOTS}", "values": {},
+                                      "tag": None, "category": None})
+                    else:
+                        cells.append({"id": f"{a}-{r}/{i % agents.REPLICA_SLOTS}",
+                                      "values": {"elapsed": round((now - task.arrived) / spec.slo_s, 3)},
+                                      "tag": f"{a} task {task.id}", "category": task.doing})
+                groups.append({"id": f"{a}-{r}", "label": f"{a}-{r}", "section": "agent replicas",
+                               "status": status, "cells": cells})
+        owners = {}
+        for a in agents.AGENTS:
+            for task in m.running[a]:
+                if task is not None and task.open_call:
+                    owners[task.open_call] = task
+        for tool, gw in m.gateways.items():
+            status = "erroring" if _status(m.tool_recent[tool], now, 300) else "saturated" if gw.queue else "ok"
+            cells = []
+            for i in range(gw.spec.limit):
+                task = owners.get((tool, i))
+                if task is None:
+                    cells.append({"id": f"{tool}/{i}", "values": {}, "tag": None, "category": None})
+                else:
+                    cells.append({"id": f"{tool}/{i}",
+                                  "values": {"elapsed": round((now - task.doing_since) / gw.spec.timeout_s, 3)},
+                                  "tag": f"{task.agent} task {task.id}", "category": "tool call"})
+            groups.append({"id": tool, "label": tool, "section": "gateway slots", "status": status,
+                           "cells": cells})
+        return {"layout": "grid", "groups": groups}
+
+    def topology_meta(self):
+        return {
+            "title": "Agents and gateway", "group_noun": "replica or tool", "cell_noun": "slot",
+            "tag_noun": "task", "category_noun": "doing",
+            "modes": [
+                {"id": "doing", "label": "Activity", "kind": "categorical",
+                 "categories": ["model call", "tool call", "waiting for the gateway", "waiting to retry"]},
+                {"id": "elapsed", "label": "Elapsed vs target", "kind": "sequential", "value": "elapsed",
+                 "ramp": "orange", "min": 0, "max": 2, "format": "percent", "mark": 1,
+                 "mark_label": "task over its target, or tool call at its timeout"},
+            ],
+            "statuses": {
+                "ok": {"label": "Healthy", "level": "good"},
+                "queueing": {"label": "Tasks waiting", "level": "warning"},
+                "saturated": {"label": "At limit", "level": "warning"},
+                "erroring": {"label": "Erroring", "level": "critical"},
+                "failing": {"label": "Tasks failing", "level": "critical"},
+            },
+        }
+
+    # -- traces ------------------------------------------------------------------
+    def traces(self, m):
+        return m.traces
+
+    def trace_meta(self):
+        return {
+            "title": "Task traces", "noun": "task", "window_s": 900,
+            "description": ("One trace per task: each model call, each tool call, time waiting at the "
+                            "gateway, and retries. Every failed or slow task is kept, plus 2% of the rest."),
+            "kinds": [{"id": "task", "label": "Task"}, {"id": "model", "label": "Model call"},
+                      {"id": "tool", "label": "Tool call"}, {"id": "gateway", "label": "Gateway wait"},
+                      {"id": "wait", "label": "Waiting for a slot"}],
+            "statuses": {
+                "ok": {"label": "OK", "level": "good"},
+                "slow": {"label": "Over target", "level": "warning"},
+                "error": {"label": "Tool error", "level": "warning"},
+                "timeout": {"label": "Timed out", "level": "critical"},
+                "rejected": {"label": "Rejected at gateway", "level": "critical"},
+                "tool_error": {"label": "Failed: tool", "level": "critical"},
+            },
+        }
+
+    def headline_stats(self, run):
+        m = run.model
+        done = sum(m.m_finished.get(a, o) for a in agents.AGENTS for o in agents.OUTCOMES)
+        ok = sum(m.m_finished.get(a, "success") for a in agents.AGENTS)
+        tools = sum(m.m_tool_calls._children.values())
+        tokens = sum(m.m_tokens._children.values())
+        return [
+            {"label": "Tasks finished", "value": int(done), "unit": "count",
+             "note": f"{ok / done:.1%} answered" if done else ""},
+            {"label": "Tool calls", "value": int(tools), "unit": "count",
+             "note": f"{len(agents.TOOLS)} tools behind one gateway"},
+            {"label": "Model tokens", "value": int(tokens), "unit": "count",
+             "note": f"{len(agents.AGENTS)} agents"},
+        ]
+
+
+ADAPTER = AgentPlatformAdapter()

@@ -1,0 +1,190 @@
+"""Adapter tests: fault injection, the agent simulator, traces, determinism.
+
+The fault-injection checks are the factory's verification loop: every
+scenario must trip the alerts it exists to demonstrate, and the fault-free
+day must trip none. Keep EXPECTED in step with sim/scenarios.py.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+ADAPTER_DIR = Path(__file__).resolve().parent.parent
+CORE = next(p / "core" for p in (ADAPTER_DIR, *ADAPTER_DIR.parents) if (p / "core" / "factory_core").is_dir())
+sys.path.insert(0, str(CORE))
+sys.path.insert(0, str(ADAPTER_DIR))
+
+from factory_core import alerts, sim  # noqa: E402
+from factory_core.export import trace_data  # noqa: E402
+from factory_core.loader import load_adapter  # noqa: E402
+from factory_core.promql import query_range  # noqa: E402
+
+from sim import agents  # noqa: E402
+
+ADAPTER = load_adapter(ADAPTER_DIR)
+META_ALERTS = {"CardinalityCapTripped"}  # pipeline health, not a domain fault
+
+# scenario -> (alert, labels) pairs that must fire; nothing else may (seed 42)
+EXPECTED = {
+    "normal": set(),
+    # hung orders.lookup calls time out; support retries, then some tasks give up
+    "tool_outage": {("ToolErrorRateHigh", "tool=orders.lookup"), ("TaskFailureRateHigh", "agent=support"),
+                    ("TaskLatencySLOBreached", "agent=support")},
+}
+
+_runs = {}
+
+
+def run(scenario, seed=42):
+    if (scenario, seed) not in _runs:
+        _runs[scenario, seed] = sim.run(ADAPTER, scenario, seed=seed, topology=False)
+    return _runs[scenario, seed]
+
+
+def fired(scenario, seed=42):
+    r = run(scenario, seed)
+    return {(a["alert"], ",".join(f"{k}={v}" for k, v in sorted(a["labels"].items())))
+            for a in alerts.evaluate_all(ADAPTER.alert_rules(), r.tsdb, 0, r.end)
+            if a["alert"] not in META_ALERTS}
+
+
+def series(r, expr, start, end, step=60):
+    return query_range(r.tsdb, expr, start, end, step)["series"]
+
+
+class FaultInjectionTest(unittest.TestCase):
+    def test_every_scenario_has_an_expectation(self):
+        self.assertEqual(set(ADAPTER.scenarios()), set(EXPECTED))
+
+    def test_each_scenario_trips_exactly_its_alerts(self):
+        for scenario, expected in EXPECTED.items():
+            with self.subTest(scenario=scenario):
+                self.assertEqual(fired(scenario), expected)
+
+    def test_normal_day_is_quiet_on_other_seeds(self):
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                self.assertEqual(fired("normal", seed), set())
+
+    def test_failures_stop_after_the_outage(self):
+        r = run("tool_outage")
+        end = next(e["t"] for e in r.events if e["kind"] == "recovery")
+        expr = 'sum(rate(agent_tasks_finished_total{outcome!="success"}[10m]))'
+        after = series(r, expr, end + 900, r.end)[0]["values"]
+        self.assertTrue(all(v == 0 for v in after if v is not None))
+
+    def test_outage_only_hurts_agents_that_call_the_tool(self):
+        r = run("tool_outage")
+        for a in agents.AGENTS:
+            failed = r.model.m_finished.get(a, "tool_error")
+            uses = any(t == "orders.lookup" for t, _ in agents.AGENTS[a].tools)
+            with self.subTest(agent=a):
+                self.assertEqual(failed > 0, uses)
+
+
+class PlatformTest(unittest.TestCase):
+    def test_limits_are_never_exceeded(self):
+        m = agents.Platform(ADAPTER.scenarios()["tool_outage"], 5)
+        for t in range(10, 4 * 3600, 10):
+            m.step(t, 10)
+            for a, spec in agents.AGENTS.items():
+                self.assertEqual(len(m.running[a]), spec.slots)
+                if m.waiting[a]:
+                    self.assertNotIn(None, m.running[a])
+            for tool, gw in m.gateways.items():
+                self.assertLessEqual(gw.inflight, agents.TOOLS[tool].limit)
+                if gw.queue:
+                    self.assertNotIn(None, gw.slots)
+
+    def test_replicas_hold_whole_groups_of_slots(self):
+        for spec in agents.AGENTS.values():
+            self.assertEqual(spec.slots % agents.REPLICA_SLOTS, 0)
+
+    def test_every_started_task_finishes_or_is_in_flight(self):
+        r = run("tool_outage")
+        m = r.model
+        for a in agents.AGENTS:
+            started = m.m_started.get(a)
+            finished = sum(m.m_finished.get(a, o) for o in agents.OUTCOMES)
+            in_flight = sum(s is not None for s in m.running[a]) + len(m.waiting[a])
+            with self.subTest(agent=a):
+                self.assertEqual(started, finished + in_flight)
+
+    def test_normal_day_meets_every_target(self):
+        r = run("normal")
+        expr = ("histogram_quantile(0.95, sum by (agent, le) (rate(agent_task_duration_seconds_bucket[1h]))) "
+                "/ max by (agent) (agent_task_duration_slo_seconds)")
+        for s in series(r, expr, 3600, r.end, 600):
+            with self.subTest(agent=s["labels"]["agent"]):
+                self.assertLess(max(v for v in s["values"] if v is not None), 1)
+
+
+class TraceTest(unittest.TestCase):
+    def test_every_failed_task_is_traced(self):
+        r = run("tool_outage")
+        failed = sum(r.model.m_finished.get(a, "tool_error") for a in agents.AGENTS)
+        self.assertEqual(sum(tr["status"] == "tool_error" for tr in r.traces), failed)
+
+    def test_spans_fit_inside_their_task(self):
+        r = run("tool_outage")
+        for tr in r.traces[:500]:
+            root = tr["spans"][0]
+            for s in tr["spans"][1:]:
+                self.assertGreaterEqual(s["start"], -1e-9)
+                self.assertLessEqual(s["start"] + s["duration"], root["duration"] + 1e-6)
+            starts = [s["start"] for s in tr["spans"][1:]]
+            self.assertEqual(starts, sorted(starts))
+
+    def test_failed_tasks_show_the_retries(self):
+        r = run("tool_outage")
+        tr = next(tr for tr in r.traces if tr["status"] == "tool_error")
+        calls = [s for s in tr["spans"] if s["kind"] in ("tool", "gateway") and s["status"] != "ok"]
+        self.assertGreaterEqual(len(calls), agents.MAX_ATTEMPTS)
+        self.assertTrue(any("retry" in s["name"] for s in calls))
+
+    def test_only_a_sample_of_ok_tasks_is_kept(self):
+        r = run("normal")
+        done = sum(r.model.m_finished.get(a, "success") for a in agents.AGENTS)
+        ok = sum(tr["status"] == "ok" for tr in r.traces)
+        self.assertLess(ok, done * agents.KEEP_OK_TRACE_P * 1.5)
+        self.assertGreater(ok, done * agents.KEEP_OK_TRACE_P * 0.5)
+
+    def test_export_keeps_every_problem_trace(self):
+        r = run("tool_outage")
+        data = trace_data(ADAPTER, r.traces)
+        kept = {tr["id"] for tr in data["items"]}
+        problems = {tr["id"] for tr in r.traces if tr["status"] != "ok"}
+        self.assertLessEqual(len(problems), len(data["items"]))
+        self.assertTrue(problems <= kept)
+
+    def test_every_span_status_and_kind_is_described(self):
+        meta = ADAPTER.trace_meta()
+        kinds = {k["id"] for k in meta["kinds"]}
+        r = run("tool_outage")
+        for tr in r.traces:
+            self.assertIn(tr["status"], meta["statuses"])
+            for s in tr["spans"]:
+                self.assertIn(s["kind"], kinds)
+                self.assertIn(s["status"], meta["statuses"])
+
+
+class DeterminismTest(unittest.TestCase):
+    def test_same_seed_same_data(self):
+        expr = "sum by (agent) (rate(agent_tasks_finished_total[5m]))"
+        a, b = (query_range(sim.run(ADAPTER, "tool_outage", seed=7, topology=False, duration_s=3 * 3600).tsdb,
+                            expr, 0, 3 * 3600, 60) for _ in range(2))
+        self.assertEqual(a, b)
+
+    def test_every_panel_query_returns_data(self):
+        r = run("normal")
+        for panel in ADAPTER.panels():
+            if panel.signal == "ingestion":
+                continue
+            for q in panel.queries:
+                with self.subTest(panel=panel.id, query=q.label):
+                    res = query_range(r.tsdb, q.expr, 0, r.end, 300)
+                    self.assertTrue(any(v is not None for s in res["series"] for v in s["values"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

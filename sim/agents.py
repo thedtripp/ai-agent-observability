@@ -1,0 +1,371 @@
+"""An agent platform: AI agents running tasks by calling a model and calling
+tools through a gateway.
+
+Each task is a loop: the agent calls the model, the model picks a tool, the
+agent calls the tool through the gateway, the result goes back into the
+model's context, and so on until a final model call writes the answer. The
+simulation is event-driven: every model call, tool call and gateway wait
+starts and ends at an exact time, so each task's trace has real spans. The
+core still scrapes the metrics every 10 s.
+
+What can go wrong in this stage:
+  * an agent's task slots fill up, so new tasks wait for a slot;
+  * a tool's gateway concurrency limit fills up, so calls wait, and calls that
+    wait too long are rejected;
+  * a tool errors or times out. Failed calls retry twice with backoff. After
+    that, the model either works around the missing result or the task fails.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+import random
+from dataclasses import dataclass, field
+
+from factory_core.metrics import Registry
+
+H, M = 3600, 60
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    rate: float          # tasks/s at load 1.0
+    slots: int           # tasks it runs at once: replicas of REPLICA_SLOTS
+    slo_s: int           # p95 task duration target
+    steps: tuple         # (min, max) tool calls per task
+    tools: tuple         # ((tool, weight), ...)
+    prompt_tokens: int   # system prompt + task text
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    median_s: float      # call latency, lognormal
+    sigma: float
+    limit: int           # gateway concurrency limit
+    out_tokens: int      # typical result size fed back to the model
+    timeout_s: float
+
+
+AGENTS = {
+    "support": AgentSpec(0.35, 32, 60, (2, 4), (("kb.search", 0.45), ("orders.lookup", 0.55)), 2500),
+    "research": AgentSpec(0.05, 24, 300, (5, 12), (("web.search", 0.45), ("web.fetch", 0.55)), 3000),
+    "coding": AgentSpec(0.06, 32, 600, (4, 9), (("code.search", 0.6), ("code.run_tests", 0.4)), 4000),
+    "analytics": AgentSpec(0.10, 16, 120, (2, 5), (("sql.query", 0.7), ("kb.search", 0.3)), 2000),
+}
+TOOLS = {
+    "kb.search": ToolSpec(0.4, 0.4, 16, 1500, 30),
+    "orders.lookup": ToolSpec(0.3, 0.35, 8, 600, 10),
+    "web.search": ToolSpec(1.0, 0.4, 16, 2000, 30),
+    "web.fetch": ToolSpec(2.5, 0.8, 16, 6000, 30),
+    "code.search": ToolSpec(0.8, 0.5, 8, 3000, 30),
+    "code.run_tests": ToolSpec(30.0, 0.4, 24, 2500, 180),
+    "sql.query": ToolSpec(4.0, 0.7, 16, 1500, 60),
+}
+
+REPLICA_SLOTS = 8          # task slots per agent replica
+TOOL_ERROR_P = 0.003        # background failure rate per call
+MAX_ATTEMPTS = 3            # a failed tool call is retried twice
+BACKOFF_S = (1.0, 2.0)
+GATEWAY_WAIT_S = 15.0       # a call queued this long at the gateway is rejected
+CONTINUE_AFTER_TOOL_FAILURE_P = 0.5   # the model works around a missing result
+TTFT_MEDIAN_S = 0.7         # model time to first token
+TOKENS_PER_S = 85           # model output speed
+PREFILL_TOKENS_PER_S = 25000
+KEEP_OK_TRACE_P = 0.02      # tail sampling: every problem trace, 2% of the rest
+MAX_KEPT_TRACES = 20000
+
+TASK_BUCKETS = (5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 450, 600, 900, 1800)
+MODEL_BUCKETS = (0.5, 1, 1.5, 2, 3, 5, 8, 13, 20, 30)
+TOOL_BUCKETS = (0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 180)
+OUTCOMES = ("success", "tool_error")
+
+
+@dataclass(eq=False)
+class Task:
+    id: int
+    agent: str
+    arrived: float
+    plan: list
+    context: int
+    started: float | None = None
+    slot: int | None = None
+    doing: str = "waiting for a slot"
+    doing_since: float = 0.0
+    final: bool = False
+    tool_failures: int = 0
+    spans: list = field(default_factory=list)
+    open_call: tuple | None = None   # (tool, gateway slot)
+
+    def span(self, name, kind, start, end, status="ok", parent="task", **attrs):
+        sid = f"s{len(self.spans)}"
+        self.spans.append({"id": sid, "parent": parent, "name": name, "kind": kind,
+                           "start": start - self.arrived, "duration": max(0.0, end - start),
+                           "status": status, "attrs": attrs})
+        return sid
+
+
+class Gateway:
+    """Per-tool concurrency limits in front of the tool servers."""
+
+    def __init__(self, tool, spec):
+        self.tool, self.spec = tool, spec
+        self.slots = [None] * spec.limit     # task id per slot
+        self.queue = []                      # [(task, attempt, queued_at)]
+
+    @property
+    def inflight(self):
+        return sum(s is not None for s in self.slots)
+
+
+class Platform:
+    def __init__(self, scenario, seed: int):
+        self.scenario = scenario
+        self.rng = random.Random(seed)
+        self.t = 0.0
+        self.events = []
+        self.traces = []
+        self._heap = []
+        self._seq = 0
+        self._ids = 0
+        self._active = set()
+        self.running = {a: [None] * spec.slots for a, spec in AGENTS.items()}
+        self.waiting = {a: [] for a in AGENTS}
+        self.gateways = {tool: Gateway(tool, spec) for tool, spec in TOOLS.items()}
+        self.recent = {a: [] for a in AGENTS}     # (t, ok) of recent finishes, for topology status
+        self.tool_recent = {tool: [] for tool in TOOLS}
+
+        r = self.registry = Registry()
+        self.m_started = r.counter("agent_tasks_started_total", "Tasks received", ("agent",))
+        self.m_finished = r.counter("agent_tasks_finished_total", "Tasks finished, by outcome", ("agent", "outcome"))
+        self.m_duration = r.histogram("agent_task_duration_seconds", "Task arrival to answer", ("agent",),
+                                      TASK_BUCKETS)
+        self.m_slo = r.gauge("agent_task_duration_slo_seconds", "p95 task duration target", ("agent",))
+        self.m_running = r.gauge("agent_tasks_running", "Tasks in progress", ("agent",))
+        self.m_queued = r.gauge("agent_tasks_waiting", "Tasks waiting for an agent slot", ("agent",))
+        self.m_slots = r.gauge("agent_task_slots", "Tasks an agent runs at once", ("agent",))
+        self.m_model_calls = r.counter("agent_model_calls_total", "Model calls", ("agent",))
+        self.m_model_latency = r.histogram("agent_model_latency_seconds", "Model call latency", ("agent",),
+                                           MODEL_BUCKETS)
+        self.m_tokens = r.counter("agent_tokens_total", "Model tokens", ("agent", "direction"))
+        self.m_tool_calls = r.counter("agent_tool_calls_total", "Tool calls through the gateway, by outcome",
+                                      ("tool", "outcome"))
+        self.m_tool_latency = r.histogram("agent_tool_latency_seconds", "Tool call latency (excluding gateway wait)",
+                                          ("tool",), TOOL_BUCKETS)
+        self.m_inflight = r.gauge("agent_gateway_inflight", "Tool calls in progress", ("tool",))
+        self.m_limit = r.gauge("agent_gateway_limit", "Gateway concurrency limit", ("tool",))
+        self.m_gw_queued = r.gauge("agent_gateway_queued", "Tool calls waiting for a gateway slot", ("tool",))
+
+        for a, spec in AGENTS.items():
+            self.m_started.inc(a, amount=0)
+            for o in OUTCOMES:
+                self.m_finished.inc(a, o, amount=0)
+            self.m_slo.set(spec.slo_s, a)
+            self.m_slots.set(spec.slots, a)
+            self.m_model_calls.inc(a, amount=0)
+            self._at(self._next_arrival(a, 0.0), self._arrive, a)
+        for tool, spec in TOOLS.items():
+            for o in ("ok", "error", "timeout", "rejected"):
+                self.m_tool_calls.inc(tool, o, amount=0)
+            self.m_limit.set(spec.limit, tool)
+        self._export()
+
+    # -- event loop ----------------------------------------------------------
+    def _at(self, t, fn, *args):
+        self._seq += 1
+        heapq.heappush(self._heap, (t, self._seq, fn, args))
+
+    def step(self, t: int, dt: int):
+        while self._heap and self._heap[0][0] <= t:
+            when, _, fn, args = heapq.heappop(self._heap)
+            self.t = when
+            fn(*args)
+        self.t = t
+        self._fault_edges()
+        self._export()
+
+    def _event(self, kind, text):
+        self.events.append({"t": int(self.t), "kind": kind, "text": text})
+
+    def _faults(self, kind):
+        return self.scenario.faults_of(kind, self.t)
+
+    def _fault_edges(self):
+        active = {(f.kind, f.start, f.end) for f in self.scenario.faults if f.active(self.t)}
+        for f in self.scenario.faults:
+            key = (f.kind, f.start, f.end)
+            if key in active and key not in self._active:
+                self._event(*self._describe(f, True))
+            elif key not in active and key in self._active:
+                self._event(*self._describe(f, False))
+        self._active = active
+
+    def _describe(self, f, starting):
+        p = f.params
+        if f.kind == "tool_outage":
+            return (("fault", f"{p['tool']} backend degraded: {p['share']:.0%} of calls hang until the "
+                              f"{TOOLS[p['tool']].timeout_s:.0f} s timeout")
+                    if starting else ("recovery", f"{p['tool']} backend recovered"))
+        return ("fault" if starting else "recovery", f"{f.kind} {'starts' if starting else 'ends'}")
+
+    # -- tasks -----------------------------------------------------------------
+    def _next_arrival(self, agent, now):
+        lam = AGENTS[agent].rate * self.scenario.load_at(now)
+        return now + self.rng.expovariate(max(lam, 1e-6))
+
+    def _arrive(self, agent):
+        spec = AGENTS[agent]
+        self._ids += 1
+        n = self.rng.randint(*spec.steps)
+        tools, weights = zip(*spec.tools)
+        plan = self.rng.choices(tools, weights, k=n)
+        task = Task(self._ids, agent, self.t, plan, spec.prompt_tokens, doing_since=self.t)
+        self.m_started.inc(agent)
+        slots = self.running[agent]
+        if None in slots:
+            self._begin(task, slots.index(None))
+        else:
+            self.waiting[agent].append(task)
+        self._at(self._next_arrival(agent, self.t), self._arrive, agent)
+
+    def _begin(self, task, slot):
+        self.running[task.agent][slot] = task
+        task.slot, task.started = slot, self.t
+        if self.t > task.arrived:
+            task.span("waiting for an agent slot", "wait", task.arrived, self.t)
+        self._model_call(task)
+
+    def _model_call(self, task):
+        out = self.rng.randint(300, 900) if not task.plan else self.rng.randint(120, 500)
+        ttft = TTFT_MEDIAN_S * math.exp(self.rng.gauss(0, 0.35))
+        latency = ttft + task.context / PREFILL_TOKENS_PER_S + out / TOKENS_PER_S
+        task.doing, task.doing_since = "model call", self.t
+        self.m_model_calls.inc(task.agent)
+        self.m_model_latency.observe(latency, task.agent)
+        self.m_tokens.inc(task.agent, "input", amount=task.context)
+        self.m_tokens.inc(task.agent, "output", amount=out)
+        final = not task.plan
+        name = "model: write answer" if final else f"model: choose next step"
+        task.span(name, "model", self.t, self.t + latency, input_tokens=task.context, output_tokens=out)
+        task.context += out
+        self._at(self.t + latency, self._after_model, task, final)
+
+    def _after_model(self, task, final):
+        if final:
+            self._finish(task, "success")
+            return
+        self._tool_call(task, task.plan.pop(0), 1)
+
+    # -- gateway and tools -------------------------------------------------------
+    def _tool_call(self, task, tool, attempt):
+        gw = self.gateways[tool]
+        task.doing, task.doing_since = "waiting for the gateway", self.t
+        if None in gw.slots:
+            self._tool_start(task, tool, attempt, self.t)
+        else:
+            entry = (task, attempt, self.t)
+            gw.queue.append(entry)
+            self._at(self.t + GATEWAY_WAIT_S, self._gateway_timeout, tool, entry)
+
+    def _gateway_timeout(self, tool, entry):
+        gw = self.gateways[tool]
+        if entry in gw.queue:
+            gw.queue.remove(entry)
+            task, attempt, queued_at = entry
+            self.m_tool_calls.inc(tool, "rejected")
+            task.span(f"gateway: {tool} (rejected, limit reached)", "gateway", queued_at, self.t, "rejected")
+            self._tool_failed(task, tool, attempt, "rejected")
+
+    def _tool_start(self, task, tool, attempt, queued_at):
+        gw, spec = self.gateways[tool], TOOLS[tool]
+        slot = gw.slots.index(None)
+        gw.slots[slot] = task.id
+        task.open_call = (tool, slot)
+        task.doing, task.doing_since = "tool call", self.t
+        if self.t > queued_at:
+            task.span(f"gateway: waiting for a {tool} slot", "gateway", queued_at, self.t)
+        hang = sum(f.params["share"] for f in self._faults("tool_outage") if f.params["tool"] == tool)
+        if self.rng.random() < hang:
+            outcome, dur = "timeout", spec.timeout_s
+        else:
+            dur = min(spec.median_s * math.exp(self.rng.gauss(0, spec.sigma)), spec.timeout_s)
+            outcome = "timeout" if dur >= spec.timeout_s else "error" if self.rng.random() < TOOL_ERROR_P else "ok"
+            if outcome == "error":
+                dur *= 0.5
+        self._at(self.t + dur, self._tool_done, task, tool, attempt, outcome, slot)
+
+    def _tool_done(self, task, tool, attempt, outcome, slot):
+        gw, spec = self.gateways[tool], TOOLS[tool]
+        gw.slots[slot] = None
+        task.open_call = None
+        start = task.doing_since
+        self.m_tool_calls.inc(tool, outcome)
+        self.m_tool_latency.observe(self.t - start, tool)
+        self.tool_recent[tool].append((self.t, outcome == "ok"))
+        label = tool if attempt == 1 else f"{tool} (retry {attempt - 1})"
+        out = 0
+        if outcome == "ok":
+            out = int(spec.out_tokens * self.rng.uniform(0.5, 1.5))
+        task.span(f"tool: {label}", "tool", start, self.t, "ok" if outcome == "ok" else outcome,
+                  **({"result_tokens": out} if out else {}))
+        while gw.queue and None in gw.slots:
+            nxt, nattempt, queued_at = gw.queue.pop(0)
+            self._tool_start(nxt, tool, nattempt, queued_at)
+        if outcome == "ok":
+            task.context += out
+            self._model_call(task)
+        else:
+            self._tool_failed(task, tool, attempt, outcome)
+
+    def _tool_failed(self, task, tool, attempt, outcome):
+        if attempt < MAX_ATTEMPTS:
+            task.doing, task.doing_since = "waiting to retry", self.t
+            self._at(self.t + BACKOFF_S[attempt - 1], self._tool_call, task, tool, attempt + 1)
+            return
+        task.tool_failures += 1
+        if self.rng.random() < CONTINUE_AFTER_TOOL_FAILURE_P:
+            task.context += 200      # the error message
+            self._model_call(task)
+        else:
+            self._finish(task, "tool_error")
+
+    # -- finishing -----------------------------------------------------------------
+    def _finish(self, task, outcome):
+        agent = task.agent
+        self.running[agent][task.slot] = None
+        duration = self.t - task.arrived
+        self.m_finished.inc(agent, outcome)
+        self.m_duration.observe(duration, agent)
+        self.recent[agent].append((self.t, outcome == "success"))
+        self._keep_trace(task, outcome, duration)
+        if self.waiting[agent]:
+            self._begin(self.waiting[agent].pop(0), task.slot)
+
+    def _keep_trace(self, task, outcome, duration):
+        slow = duration > AGENTS[task.agent].slo_s
+        status = outcome if outcome != "success" else "slow" if slow else "ok"
+        if status == "ok" and self.rng.random() >= KEEP_OK_TRACE_P:
+            return
+        if len(self.traces) >= MAX_KEPT_TRACES:
+            return
+        root = {"id": "task", "parent": None, "name": f"{task.agent} task", "kind": "task", "start": 0.0,
+                "duration": duration, "status": status, "attrs": {}}
+        self.traces.append({
+            "id": f"{task.agent}-{task.id}", "t": task.arrived, "name": f"{task.agent} task {task.id}",
+            "status": status,
+            "attrs": {"agent": task.agent, "model calls": sum(s["kind"] == "model" for s in task.spans),
+                      "tool calls": sum(s["kind"] == "tool" for s in task.spans),
+                      "context tokens": task.context},
+            "spans": [root] + task.spans,
+        })
+
+    # -- export --------------------------------------------------------------------
+    def _export(self):
+        for a in AGENTS:
+            self.recent[a] = [(t, ok) for t, ok in self.recent[a] if t > self.t - 900]
+            self.m_running.set(sum(s is not None for s in self.running[a]), a)
+            self.m_queued.set(len(self.waiting[a]), a)
+        for tool, gw in self.gateways.items():
+            self.tool_recent[tool] = [(t, ok) for t, ok in self.tool_recent[tool] if t > self.t - 900]
+            self.m_inflight.set(gw.inflight, tool)
+            self.m_gw_queued.set(len(gw.queue), tool)
