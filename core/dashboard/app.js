@@ -543,7 +543,7 @@ function renderTraces() {
     text: `${items.length} sampled ${noun}${items.length === 1 ? "" : "s"} in the ${fmtDuration(w)} before ${fmtClock(state.cursor)}` }));
   for (const x of items) {
     const row = el("button", { class: "trace-row", type: "button", "aria-pressed": String(x.id === state.traceId),
-      onclick: () => { state.traceId = x.id; state.traceChosen = true; renderTraces(); writeHash(); } },
+      onclick: () => { state.traceId = x.id; state.traceChosen = true; state.pendingTrace = null; renderTraces(); writeHash(); } },
       el("span", { class: "tr-time", text: fmtClockS(x.t) }),
       el("span", { class: "tr-name", text: x.name }),
       el("span", { class: "tr-dur", text: fmtSpan(x.duration) }),
@@ -562,7 +562,7 @@ function renderWaterfall(x) {
   const total = Math.max(x.duration, 1e-3);
   const head = el("div", { class: "card-head" },
     el("h3", { text: x.name }),
-    el("span", { class: "now" }, `${fmtClockS(x.t)} · `, el("b", { text: fmtSpan(x.duration) }), ` · ${x.spans.length} spans `, traceChip(x.status)));
+    el("span", { class: "now" }, `${fmtClockS(x.t)} · `, el("b", { text: fmtSpan(x.duration) }), ` · ${(x.span_count ?? x.spans.length) > x.spans.length ? `${x.spans.length} of ${x.span_count}` : x.spans.length} spans `, traceChip(x.status)));
   const attrs = el("div", { class: "trace-attrs" }, ...Object.entries(x.attrs || {}).map(([k, v]) =>
     el("span", {}, `${k} `, el("b", { text: String(v) }))));
   const ticks = el("div", { class: "wf-axis" });
@@ -601,7 +601,9 @@ function renderWaterfall(x) {
   box.replaceChildren(head, attrs, el("div", { class: "wf" }, el("div", { class: "wf-row wf-axis-row" }, el("span"), ticks), ...rows), det);
 }
 function writeHash() {
-  const tr = state.traceId && state.traceChosen ? `&trace=${encodeURIComponent(state.traceId)}` : "";
+  // a linked trace not reached yet stays in the URL, so a refresh keeps it
+  const id = state.pendingTrace || (state.traceChosen ? state.traceId : null);
+  const tr = id ? `&trace=${encodeURIComponent(id)}` : "";
   history.replaceState(null, "", `#t=${Math.round(state.cursor)}${tr}`);
 }
 
@@ -690,10 +692,17 @@ function init(d) {
     const m = d.traces.meta;
     $("#traces-section").hidden = false;
     $("#h-traces").textContent = m.title || "Traces";
-    $("#trace-note").textContent = `${m.description ? m.description + " " : ""}Sampled: every ${m.noun || "trace"} with a problem, plus an even sample of the rest (${d.traces.items.length.toLocaleString("en-US")} of ${d.traces.sampled.toLocaleString("en-US")} kept). The list follows the time cursor; hover a span for details.`;
+    const noun = m.noun || "trace", n = (v) => v.toLocaleString("en-US");
+    const tp = d.traces, problems = tp.problems ?? 0, kept = tp.problems_kept ?? problems;
+    const how = problems > kept
+      ? `Sampled: ${n(problems)} ${noun}s had a problem, more than the page holds, so it keeps an even sample of ${n(kept)} of them across the run`
+      : `Sampled: every ${noun} with a problem${tp.items.length > kept ? ", plus an even sample of the rest" : ""}`;
+    $("#trace-note").textContent = `${m.description ? m.description + " " : ""}${how} (${n(tp.items.length)} of ${n(tp.sampled)} kept). The list follows the time cursor; hover a span for details.`;
     state.traceFilter = "all";
     const fromTrace = /trace=([^&]+)/.exec(location.hash);
-    if (fromTrace) state.pendingTrace = decodeURIComponent(fromTrace[1]);
+    // a linked trace that isn't in the sample can never be reached: ignore it
+    if (fromTrace && d.traces.items.some((x) => x.id === decodeURIComponent(fromTrace[1])))
+      state.pendingTrace = decodeURIComponent(fromTrace[1]);
     renderTraceControls();
   } else d.traces = null;
   const slider = $("#cursor");
@@ -712,7 +721,8 @@ function init(d) {
   window.addEventListener("hashchange", () => {
     const m = /t=(\d+)/.exec(location.hash);
     const tr = /trace=([^&]+)/.exec(location.hash);
-    if (tr && d.traces && decodeURIComponent(tr[1]) !== state.traceId) state.pendingTrace = decodeURIComponent(tr[1]);
+    if (tr && d.traces && decodeURIComponent(tr[1]) !== state.traceId
+        && d.traces.items.some((x) => x.id === decodeURIComponent(tr[1]))) state.pendingTrace = decodeURIComponent(tr[1]);
     if (m && +m[1] !== Math.round(state.cursor)) setCursor(+m[1]);
     else if (state.pendingTrace) renderTraces();
   });
