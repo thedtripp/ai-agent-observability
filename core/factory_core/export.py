@@ -100,11 +100,36 @@ def _ms(v):
 
 
 def _spread(items, n):
-    """Up to n items, evenly spaced through the list (which is in time order)."""
+    """Up to n items, evenly spaced through the list (sorted by time first)."""
+    if n <= 0:
+        return []
     if len(items) <= n:
         return list(items)
     stride = len(items) / n
     return [items[int(i * stride)] for i in range(n)]
+
+
+def _trim_spans(spans, limit=MAX_SPANS):
+    """At most ``limit`` spans, in their original order. Over the limit, keep
+    the roots, every span with a non-ok status and their ancestors, then fill
+    with the earliest of the rest, so a problem span is never the one cut."""
+    if len(spans) <= limit:
+        return spans
+    index = {s["id"]: i for i, s in enumerate(spans)}
+    keep = set()
+    for i, s in enumerate(spans):
+        if s.get("parent") is None or s.get("status", "ok") != "ok":
+            j, hops = i, 0
+            while j is not None and j not in keep and hops < 64:
+                keep.add(j)
+                j = index.get(spans[j].get("parent"))
+                hops += 1
+    keep = set(sorted(keep)[:limit])
+    for i in range(len(spans)):
+        if len(keep) >= limit:
+            break
+        keep.add(i)
+    return [spans[i] for i in sorted(keep)]
 
 
 def trace_data(adapter, traces, max_traces=MAX_TRACES):
@@ -117,25 +142,37 @@ def trace_data(adapter, traces, max_traces=MAX_TRACES):
     meta = adapter.trace_meta()
     levels = {k: v.get("level", "good") for k, v in meta.get("statuses", {}).items()}
     is_problem = lambda tr: levels.get(tr["status"], "good" if tr["status"] == "ok" else "warning") != "good"
-    problems = [tr for tr in traces if is_problem(tr)]
-    good = [tr for tr in traces if not is_problem(tr)]
+    # adapters may return traces in any order (completion order, per worker):
+    # sort first so "evenly spaced" means evenly spaced in time; drop repeated ids
+    ordered, ids = [], set()
+    for tr in sorted(traces, key=lambda tr: (tr["t"], tr["id"])):
+        if tr["id"] not in ids:
+            ids.add(tr["id"])
+            ordered.append(tr)
+    problems = [tr for tr in ordered if is_problem(tr)]
+    good = [tr for tr in ordered if not is_problem(tr)]
     keep = _spread(problems, max_traces)
+    problems_kept = len(keep)
     room = max_traces - len(keep)
     if room > 0 and good:
         keep += _spread(good, room)
     keep.sort(key=lambda tr: (tr["t"], tr["id"]))
     items = []
     for tr in keep:
-        items.append({
+        spans = _trim_spans(tr["spans"])
+        item = {
             "id": tr["id"], "t": _ms(tr["t"]), "name": tr["name"], "status": tr["status"],
             "duration": _ms(max((s["start"] + s["duration"] for s in tr["spans"]), default=0)),
             "attrs": tr.get("attrs", {}),
+            "span_count": len(tr["spans"]),
             "spans": [{"id": s["id"], "parent": s.get("parent"), "name": s["name"], "kind": s["kind"],
                        "start": _ms(s["start"]), "duration": _ms(s["duration"]),
                        "status": s.get("status", "ok"), "attrs": s.get("attrs", {})}
-                      for s in tr["spans"][:MAX_SPANS]],
-        })
-    return {"meta": meta, "sampled": len(traces), "problems": len(problems), "items": items}
+                      for s in spans],
+        }
+        items.append(item)
+    return {"meta": meta, "sampled": len(ordered), "problems": len(problems),
+            "problems_kept": problems_kept, "items": items}
 
 
 def build_data(run, measured=None, step=60):

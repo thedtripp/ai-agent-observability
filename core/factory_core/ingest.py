@@ -44,6 +44,9 @@ class Ingestor:
         self._seen: dict[str, set] = {}
         # last sample time per budget key, kept only for metrics with an explicit cap
         self._last: dict[str, dict] = {}
+        # earliest time a capped metric's budget could free a place; until then
+        # a full budget is just full and needs no scan
+        self._next_expiry: dict[str, int] = {}
         self._metric_of: dict[str, str] = {}
         self._kinds: dict[str, str] = {}
         self.ingested = 0
@@ -66,7 +69,8 @@ class Ingestor:
                 budget_key = tuple(kv for kv in labels if kv[0] != "le")
                 seen = self._seen.setdefault(metric, set())
                 if budget_key not in seen:
-                    if capped and len(seen) >= self.cap_for(metric):
+                    if capped and len(seen) >= self.cap_for(metric) \
+                            and t >= self._next_expiry.get(metric, t):
                         self._expire(metric, t)
                     if len(seen) >= self.cap_for(metric):
                         self.dropped[metric] = self.dropped.get(metric, 0) + 1
@@ -82,12 +86,19 @@ class Ingestor:
         self._self_metrics(t)
 
     def _expire(self, metric: str, t: int) -> None:
-        """Free budget held by combinations with no samples for SERIES_STALE_S."""
+        """Free budget held by combinations with no samples for SERIES_STALE_S.
+
+        One scan, then nothing can expire before the oldest remaining
+        combination goes stale (last-sample times only move forward), so the
+        next scan waits for that. A flood of new combinations against a full
+        budget costs one scan per staleness horizon, not one per sample."""
         last = self._last.get(metric, {})
         seen = self._seen[metric]
         for key in [k for k in seen if last.get(k, t) <= t - SERIES_STALE_S]:
             seen.discard(key)
             last.pop(key, None)
+        oldest = min((last.get(k, t) for k in seen), default=t)
+        self._next_expiry[metric] = max(oldest + SERIES_STALE_S, t + 1)
 
     def _self_metrics(self, t: int) -> None:
         tsdb = self.tsdb

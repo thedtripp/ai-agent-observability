@@ -62,11 +62,17 @@ class _Handler(SimpleHTTPRequestHandler):
                 return self._json({"status": "success",
                                    "data": evaluate_all(run.adapter.alert_rules(), run.tsdb, 0, run.end)})
             if url.path == "/api/v1/traces":
-                lo, hi = float(q.get("start", 0)), float(q.get("end", run.end))
+                try:
+                    lo, hi = float(q.get("start", 0)), float(q.get("end", run.end))
+                    limit = int(q.get("limit", 1000))
+                except ValueError:
+                    return self._json({"status": "error", "error": "start, end and limit must be numbers"}, 400)
                 want = q.get("status")
                 items = [tr for tr in run.traces if lo <= tr["t"] <= hi
                          and (want is None or tr["status"] == want)]
-                return self._json({"status": "success", "data": items})
+                items.sort(key=lambda tr: (tr["t"], tr["id"]))
+                return self._json({"status": "success", "data": items[:max(0, limit)],
+                                   "total": len(items)})
             if url.path == "/api/v1/series":
                 return self._json({"status": "success", "data": run.tsdb.stats()})
             if url.path == "/metrics":
