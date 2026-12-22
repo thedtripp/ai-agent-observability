@@ -526,6 +526,12 @@ function renderTraces() {
   if (!tr) return;
   const noun = tr.meta.noun || "trace";
   const items = tracesInWindow();
+  // a trace named in the link waits until the cursor's window contains it
+  if (state.pendingTrace && items.find((x) => x.id === state.pendingTrace)) {
+    state.traceId = state.pendingTrace;
+    state.traceChosen = true;
+    state.pendingTrace = null;
+  }
   if (!items.find((x) => x.id === state.traceId)) {
     const first = items.find((x) => traceLevel(x.status) !== "good") || items[0];
     state.traceId = first ? first.id : null;
@@ -687,7 +693,7 @@ function init(d) {
     $("#trace-note").textContent = `${m.description ? m.description + " " : ""}Sampled: every ${m.noun || "trace"} with a problem, plus an even sample of the rest (${d.traces.items.length.toLocaleString("en-US")} of ${d.traces.sampled.toLocaleString("en-US")} kept). The list follows the time cursor; hover a span for details.`;
     state.traceFilter = "all";
     const fromTrace = /trace=([^&]+)/.exec(location.hash);
-    if (fromTrace) { state.traceId = decodeURIComponent(fromTrace[1]); state.traceChosen = true; }
+    if (fromTrace) state.pendingTrace = decodeURIComponent(fromTrace[1]);
     renderTraceControls();
   } else d.traces = null;
   const slider = $("#cursor");
@@ -705,7 +711,10 @@ function init(d) {
 
   window.addEventListener("hashchange", () => {
     const m = /t=(\d+)/.exec(location.hash);
+    const tr = /trace=([^&]+)/.exec(location.hash);
+    if (tr && d.traces && decodeURIComponent(tr[1]) !== state.traceId) state.pendingTrace = decodeURIComponent(tr[1]);
     if (m && +m[1] !== Math.round(state.cursor)) setCursor(+m[1]);
+    else if (state.pendingTrace) renderTraces();
   });
   let rt;
   new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(() => state.charts.forEach((c) => c.render()), 80); }).observe($("main"));
