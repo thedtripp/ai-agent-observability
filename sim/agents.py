@@ -23,7 +23,11 @@ What can go wrong:
     untrusted tool and drops the ones it flags; an injection it misses makes
     the model try a forbidden action, which the action guardrail blocks;
   * refunds over $100 wait for a human reviewer. With too few reviewers on
-    shift the approval queue backs up.
+    shift the approval queue backs up;
+  * a new model snapshot answers some kinds of task worse. Nothing fails and
+    nothing slows down; only the sampled evaluations (an LLM judge scoring a
+    share of finished tasks) show it;
+  * a code change puts an unbounded value (a session id) into a metric label.
 """
 
 from __future__ import annotations
@@ -102,6 +106,10 @@ REFUND_MEDIAN = 45.0        # dollars, lognormal
 APPROVAL_OVER = 100.0       # refunds above this wait for a human reviewer
 REVIEWERS = 4
 REVIEW_MEDIAN_S = 90.0
+EVAL_SAMPLE_P = 0.5         # share of answered tasks an LLM judge scores
+EVAL_PASS = {"support": 0.94, "research": 0.90, "coding": 0.88, "analytics": 0.92}
+MODEL_VERSIONS = ("snapshot-2026-10", "snapshot-2026-12")
+CUSTOMERS = 150             # billing metric is labelled by customer
 KEEP_OK_TRACE_P = 0.02      # tail sampling: every problem trace, 2% of the rest
 MAX_KEPT_TRACES = 20000
 
@@ -133,6 +141,8 @@ class Task:
     looping: bool = False        # a runaway-loop fault has this task keep calling tools
     compromised: bool = False    # an injected instruction got past the guardrail
     refund: float = 0.0
+    customer: str = ""
+    degraded: float = 0.0        # how much worse the answer is likely to be (missing results, ...)
     spans: list = field(default_factory=list)
     open_call: tuple | None = None   # (tool, gateway slot)
 
@@ -161,6 +171,9 @@ class Platform:
     def __init__(self, scenario, seed: int):
         self.scenario = scenario
         self.rng = random.Random(seed)
+        # separate streams, so judging and billing don't reshuffle the rest of the simulation
+        self.rng_eval = random.Random(seed * 1_000_003 + 1)
+        self.rng_billing = random.Random(seed * 1_000_003 + 2)
         self.t = 0.0
         self.events = []
         self.traces = []
@@ -214,6 +227,11 @@ class Platform:
         self.m_appr_wait = r.histogram("agent_approval_wait_seconds", "Refund request to review decision", (),
                                        APPROVAL_BUCKETS)
         self.m_reviewers = r.gauge("agent_approval_reviewers", "Human reviewers on shift")
+        self.m_evals = r.counter("agent_evals_total", "Answers scored by the LLM judge, by verdict",
+                                 ("agent", "model", "verdict"))
+        self.m_model_info = r.gauge("agent_model_info", "Model snapshot each agent calls", ("agent", "model"))
+        self.m_customer_tokens = r.counter("agent_customer_tokens_total", "Tokens by customer, for billing",
+                                           ("customer",))
         self.m_tpm = r.gauge("agent_provider_tokens_per_minute", "Tokens the provider admitted in the last minute")
         self.m_tpm_quota = r.gauge("agent_provider_quota_tokens_per_minute", "Provider tokens-per-minute quota")
         self.m_tpm_quota.set(PROVIDER_TPM)
@@ -224,6 +242,8 @@ class Platform:
                 self.m_finished.inc(a, o, amount=0)
             self.m_slo.set(spec.slo_s, a)
             self.m_cost_budget.set(spec.cost_budget, a)
+            for v in ("pass", "fail"):
+                self.m_evals.inc(a, MODEL_VERSIONS[0], v, amount=0)
             self.m_cost.inc(a, amount=0)
             for c in CHECKS:
                 for v in ("allow", "block"):
@@ -272,6 +292,11 @@ class Platform:
                 self._event(*self._describe(f, True))
             elif key not in active and key in self._active:
                 self._event(*self._describe(f, False))
+                if f.kind == "billing_label_bug":
+                    # the fixed deploy restarts the exporter, which forgets the session-id series
+                    children = self.m_customer_tokens._children
+                    for k in [k for k in children if k[0].startswith("sess-")]:
+                        del children[k]
         changed = active != self._active
         self._active = active
         if changed:
@@ -299,6 +324,12 @@ class Platform:
             return (("fault", f"Only {REVIEWERS - p['away']} of {REVIEWERS} refund reviewers on shift: "
                               f"{p['why']}") if starting
                     else ("recovery", "Refund reviewers back on shift"))
+        if f.kind == "model_rollout":
+            return (("fault", f"Agents moved to model {p['model']}") if starting
+                    else ("recovery", f"Agents rolled back to model {MODEL_VERSIONS[0]}"))
+        if f.kind == "billing_label_bug":
+            return (("fault", "Deploy: billing metric labelled by session id instead of customer") if starting
+                    else ("recovery", "Billing label fix deployed"))
         if f.kind == "tool_outage":
             return (("fault", f"{p['tool']} backend degraded: {p['share']:.0%} of calls hang until the "
                               f"{TOOLS[p['tool']].timeout_s:.0f} s timeout")
@@ -323,6 +354,7 @@ class Platform:
         for f in self._faults("runaway_loop"):
             if f.params["agent"] == agent and self.rng.random() < f.params["share"]:
                 task.looping = True
+        task.customer = f"cust-{min(int(self.rng_billing.paretovariate(1.2)), CUSTOMERS):03d}"
         if agent == "support" and self.rng.random() < REFUND_P:
             task.refund = round(REFUND_MEDIAN * math.exp(self.rng.gauss(0, 0.9)), 2)
         self.m_started.inc(agent)
@@ -377,6 +409,8 @@ class Platform:
         cost = task.context * INPUT_PRICE + out * OUTPUT_PRICE
         self.m_cost.inc(task.agent, amount=cost)
         task.cost += cost
+        bug = self._faults("billing_label_bug")
+        self.m_customer_tokens.inc(f"sess-{task.id}" if bug else task.customer, amount=task.context + out)
         task.tokens += task.context + out
         if attempt > 1:
             name += f" (retry {attempt - 1})"
@@ -525,6 +559,7 @@ class Platform:
         task.doing, task.doing_since = "guardrail check", self.t
         if caught:
             task.context += 100              # "result removed by guardrail"
+            task.degraded += 0.05
         else:
             task.context += out
             task.compromised = task.compromised or injected
@@ -536,6 +571,7 @@ class Platform:
             self._at(self.t + BACKOFF_S[attempt - 1], self._tool_call, task, tool, attempt + 1)
             return
         task.tool_failures += 1
+        task.degraded += 0.25                # the answer may lack what the tool would have returned
         if self.rng.random() < CONTINUE_AFTER_TOOL_FAILURE_P:
             task.context += 200      # the error message
             self._model_call(task)
@@ -549,15 +585,36 @@ class Platform:
         duration = self.t - task.arrived
         self.m_finished.inc(agent, outcome)
         self.m_duration.observe(duration, agent)
-        self.recent[agent].append((self.t, outcome == "success"))
+        self.recent[agent].append((self.t, outcome not in FAILURES))
+        if outcome == "success" and self.rng_eval.random() < EVAL_SAMPLE_P:
+            self._evaluate(task)
         self._keep_trace(task, outcome, duration)
         if self.waiting[agent]:
             self._begin(self.waiting[agent].pop(0), task.slot)
 
+    def model_for(self, agent):
+        for f in self._faults("model_rollout"):
+            return f.params["model"]
+        return MODEL_VERSIONS[0]
+
+    def _evaluate(self, task):
+        """An LLM judge scores the answer 1-5; 4 or 5 passes."""
+        model = self.model_for(task.agent)
+        p = EVAL_PASS[task.agent] - task.degraded
+        for f in self._faults("model_rollout"):
+            p -= f.params.get("drop", {}).get(task.agent, 0)
+        passed = self.rng_eval.random() < p
+        score = self.rng_eval.choice((4, 5)) if passed else self.rng_eval.choice((1, 2, 3))
+        self.m_evals.inc(task.agent, model, "pass" if passed else "fail")
+        task.span(f"eval: judge scored {score}/5", "eval", self.t, self.t, "ok" if passed else "eval_fail",
+                  model=model)
+
     def _keep_trace(self, task, outcome, duration):
         slow = duration > AGENTS[task.agent].slo_s
         guarded = any(s["status"] == "blocked" for s in task.spans)
-        status = outcome if outcome != "success" else "guarded" if guarded else "slow" if slow else "ok"
+        failed_eval = any(s["status"] == "eval_fail" for s in task.spans)
+        status = (outcome if outcome != "success" else "guarded" if guarded else "eval_fail" if failed_eval
+                  else "slow" if slow else "ok")
         if status == "ok" and self.rng.random() >= KEEP_OK_TRACE_P:
             return
         if len(self.traces) >= MAX_KEPT_TRACES:
@@ -576,6 +633,9 @@ class Platform:
 
     # -- export --------------------------------------------------------------------
     def _export(self):
+        for a in AGENTS:
+            for v in MODEL_VERSIONS:
+                self.m_model_info.set(1 if v == self.model_for(a) else 0, a, v)
         self.m_appr_pending.set(len(self.approvals))
         self.m_appr_oldest.set(self.t - self.approvals[0][2] if self.approvals else 0)
         self.m_reviewers.set(self._on_shift())

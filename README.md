@@ -9,10 +9,11 @@ engine, threshold alerting, sampled task traces and a static dashboard.
 
 * Live dashboard: https://thedtripp.github.io/ai-agent-observability/
 
-> **Stage 3 of 5.** Four agents, seven tools behind a gateway, a model
-> provider with a shared token quota, guardrails, token budgets, human
-> approval for large refunds, cost, task traces and six faults. Later stages
-> add quality evaluations, a 24-hour incident day and the full docs.
+> **Stage 4 of 5.** The full simulator: four agents, seven tools behind a
+> gateway, a model provider with a shared token quota, guardrails, token
+> budgets, human approval, cost, quality evaluations, task traces, seven
+> single-fault scenarios and a 24-hour incident day. The last stage adds the
+> full docs.
 
 ## What is simulated
 
@@ -58,6 +59,14 @@ repeats until the model writes the answer.
 * **Human approval.** 20% of support tasks end in a refund. Refunds up to $100
   are issued at once; larger ones (about 4% of support tasks) wait for one of
   4 human reviewers, who take about 90 s each.
+* **Evaluations.** An LLM judge scores half of all answered tasks from 1 to 5;
+  4 or 5 passes. Normally 88–94% pass, depending on the agent. Answers written
+  without a tool result the agent needed are more likely to fail.
+  `agent_evals_total` is labelled by model snapshot, so a model change shows
+  up as a new series.
+* **Billing.** Tokens are also counted per customer
+  (`agent_customer_tokens_total{customer}`) for billing. About 120 customers
+  appear on a normal day; the metric's label budget is 300.
 * **Traffic** follows a work day: quiet overnight, busiest from 10:00 to 15:00.
 
 ## The golden signals here
@@ -80,6 +89,8 @@ repeats until the model writes the answer.
 | runaway_loop | A prompt change makes half of analytics tasks keep querying, 02:00–03:00 | TokenBudgetExceeded, TaskFailureRateHigh and CostPerTaskHigh (analytics) |
 | prompt_injection | A quarter of web results carry injected instructions, 02:00–03:00 | GuardrailBlocksSpike (research, tool results); UnsafeActionAttempted (research) |
 | approval_backlog | The refund review tool is down, 02:00–03:30 | ApprovalBacklog |
+| eval_regression | Every agent moves to a new model snapshot that writes worse code, 02:00–04:00 | EvalScoreDropped (coding) |
+| incident | 24 h launch day with six faults, from 10:00 to 19:30 (below) | 12 alerts, plus CardinalityCapTripped |
 
 `python -m unittest discover -s tests` checks that every scenario trips exactly
 these alerts and that nothing fires on a normal day.
@@ -98,6 +109,9 @@ Three things these scenarios show:
 * **A budget turns a runaway into a bounded cost.** In runaway_loop, every
   looping task is stopped at its token budget. The bill per task still goes
   up, which the hourly cost-per-task alert catches.
+* **"Succeeds but worse" only shows up in evals.** In eval_regression, coding
+  tasks finish just as often and just as fast; only the judge's scores drop,
+  and splitting them by model snapshot names the cause.
 * **Defence in depth.** In prompt_injection, the result guardrail removes 95%
   of the injected pages. The other 5% reach the model, which then tries a
   forbidden action; the action guardrail stops every one. The page goes to
@@ -108,6 +122,26 @@ to resist that. ToolErrorRateHigh divides by at least 6 calls a minute
 (`clamp_min(..., 0.1)`), so one unlucky call to a quiet tool doesn't read as a
 50% error rate. GuardrailBlocksSpike counts blocks (more than 10 in 10 min)
 rather than a ratio, and CostPerTaskHigh averages over an hour.
+
+## The incident day
+
+`incident` is a 24-hour launch day:
+
+| Time | Fault | What fires |
+|---|---|---|
+| 10:00–11:00 | Launch doubles traffic on every agent | |
+| 10:20–11:00 | orders.lookup degrades under the load | GatewaySaturated, ToolErrorRateHigh; support TasksQueueing, TaskLatencySLOBreached, TaskFailureRateHigh |
+| 12:30–13:30 | A prompt change makes half of analytics tasks loop | TokenBudgetExceeded, TaskFailureRateHigh, CostPerTaskHigh (analytics) |
+| 14:00–15:00 | Injected instructions on popular web pages | GuardrailBlocksSpike, UnsafeActionAttempted (research) |
+| 15:30–19:00 | A new model snapshot ships; it writes worse code | EvalScoreDropped (coding), from 15:48 until after the 19:00 rollback |
+| 15:30–16:30 | The same deploy labels the billing metric with session ids | CardinalityCapTripped |
+| 18:00–19:30 | The refund review tool goes down | ApprovalBacklog |
+
+The cardinality alert fires twice. Fixing the label at 16:30 restarts the
+exporter, so the session-id series stop, but they keep their place in the
+300-series budget until they have gone an hour without samples. Until 17:30,
+any real customer seen for the first time is still dropped. Fixing a bad label
+is half the fix; the junk series also have to age out (or be deleted).
 
 ## Traces
 
@@ -132,14 +166,15 @@ who is reviewing which task's refund, and how many refunds are waiting.
 
 ## Measured numbers
 
-From `python run.py bench`: single-threaded CPython on a shared 4-core cloud
-container, prompt_injection scenario (6 h simulated, 10 s scrapes).
+From the dashboard build: single-threaded CPython on a shared 4-core cloud
+container, incident scenario (24 h simulated, 10 s scrapes).
 
 | | |
 |---|---|
-| Samples per scrape | 435 |
-| Ingestion (storage only) | 0.4–1.0 M samples/s (varies run to run on this machine) |
-| Panel and alert queries, full range at 60 s step | p50 2.0 ms, p99 28 ms |
+| Scrapes | 8,641 |
+| Samples ingested | 4.8 M (290 K dropped by the cardinality cap) |
+| Ingestion (storage only) | ~0.7 M samples/s (0.4–1.0 M from run to run on this machine) |
+| Panel and alert queries, full 24 h at 60 s step | p50 8.8 ms, p99 120 ms |
 
 ## Run it
 

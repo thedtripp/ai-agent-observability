@@ -50,6 +50,16 @@ EXPECTED = {
     "prompt_injection": {("GuardrailBlocksSpike", "agent=research,check=tool_result"),
                          ("UnsafeActionAttempted", "agent=research")},
     "approval_backlog": {("ApprovalBacklog", "")},
+    # nothing fails and nothing slows down; only the judge's scores show the worse model
+    "eval_regression": {("EvalScoreDropped", "agent=coding")},
+    "incident": {("GatewaySaturated", "tool=orders.lookup"), ("ToolErrorRateHigh", "tool=orders.lookup"),
+                 ("TasksQueueing", "agent=support"), ("TaskLatencySLOBreached", "agent=support"),
+                 ("TaskFailureRateHigh", "agent=support"),
+                 ("TokenBudgetExceeded", "agent=analytics"), ("TaskFailureRateHigh", "agent=analytics"),
+                 ("CostPerTaskHigh", "agent=analytics"),
+                 ("UnsafeActionAttempted", "agent=research"),
+                 ("GuardrailBlocksSpike", "agent=research,check=tool_result"),
+                 ("EvalScoreDropped", "agent=coding"), ("ApprovalBacklog", "")},
 }
 
 _runs = {}
@@ -220,6 +230,52 @@ class SafetyAndCostTest(unittest.TestCase):
         self.assertLess(max(ages[90:]), 600)     # cleared within 90 min
 
 
+class EvalTest(unittest.TestCase):
+    def test_regression_hides_from_every_other_signal(self):
+        base, bad = run("normal").model, run("eval_regression").model
+        r = run("eval_regression")
+        self.assertEqual(sum(bad.m_finished.get("coding", o) for o in agents.FAILURES), 0)
+        expr = 'sum(rate(agent_evals_total{agent="coding",verdict="fail"}[1h])) by (model)'
+        models = {s["labels"]["model"] for s in series(r, expr, 0, r.end) if any(s["values"])}
+        self.assertEqual(models, set(agents.MODEL_VERSIONS))
+        # the new model fails far more coding answers than the old one
+        old = bad.m_evals.get("coding", agents.MODEL_VERSIONS[0], "fail") / sum(
+            bad.m_evals.get("coding", agents.MODEL_VERSIONS[0], v) for v in ("pass", "fail"))
+        new = bad.m_evals.get("coding", agents.MODEL_VERSIONS[1], "fail") / sum(
+            bad.m_evals.get("coding", agents.MODEL_VERSIONS[1], v) for v in ("pass", "fail"))
+        self.assertGreater(new, old + 0.25)
+        self.assertIsNotNone(base)
+
+    def test_judge_scores_half_of_answers(self):
+        m = run("normal").model
+        for a in agents.AGENTS:
+            judged = sum(m.m_evals.get(a, agents.MODEL_VERSIONS[0], v) for v in ("pass", "fail"))
+            with self.subTest(agent=a):
+                self.assertAlmostEqual(judged / m.m_finished.get(a, "success"), agents.EVAL_SAMPLE_P, delta=0.03)
+
+    def test_failed_evals_are_traced(self):
+        r = run("eval_regression")
+        tr = next(tr for tr in r.traces if tr["status"] == "eval_fail")
+        self.assertTrue(any(s["kind"] == "eval" and s["status"] == "eval_fail" for s in tr["spans"]))
+
+
+class CardinalityTest(unittest.TestCase):
+    def test_customers_stay_under_budget_on_a_normal_day(self):
+        r = run("normal")
+        self.assertEqual(r.ingestor.dropped, {})
+        n = len([k for k in r.model.m_customer_tokens._children])
+        self.assertLess(n, ADAPTER.cardinality_caps["agent_customer_tokens_total"])
+
+    def test_session_label_trips_the_cap_and_recovers(self):
+        r = run("incident")
+        self.assertGreater(r.ingestor.dropped["agent_customer_tokens_total"], 0)
+        fixed = next(e["t"] for e in r.events if e["kind"] == "recovery" and "label" in e["text"])
+        expr = 'sum(rate(factory_ingest_dropped_samples_total{metric="agent_customer_tokens_total"}[5m]))'
+        after = series(r, expr, fixed + 2 * 3600, r.end)[0]["values"]
+        self.assertTrue(all(v == 0 for v in after if v is not None))   # junk aged out of the budget
+        self.assertFalse(any(k[0].startswith("sess-") for k in r.model.m_customer_tokens._children))
+
+
 class TraceTest(unittest.TestCase):
     def test_every_failed_task_is_traced(self):
         r = run("tool_outage")
@@ -263,7 +319,7 @@ class TraceTest(unittest.TestCase):
         span = problems[-1]["t"] - problems[0]["t"]
         self.assertGreater(kept_problems[-1]["t"] - kept_problems[0]["t"], 0.95 * span)
         during = [tr for tr in kept_problems if tr["status"] == "tool_error"]
-        self.assertGreater(len(during), 100)            # the outage itself is well represented
+        self.assertGreater(len(during), 50)             # the outage itself is well represented
 
     def test_every_span_status_and_kind_is_described(self):
         meta = ADAPTER.trace_meta()

@@ -209,6 +209,30 @@ class AlertTest(unittest.TestCase):
 
 
 
+class CardinalityExpiryTest(unittest.TestCase):
+    def test_stale_combinations_leave_the_budget(self):
+        from factory_core.ingest import Ingestor, SERIES_STALE_S
+        from factory_core.tsdb import TSDB
+        ing = Ingestor(TSDB(), lambda n: "gauge", caps={"m": 3})
+        junk = [("m", (("id", f"j{i}"),), 1.0) for i in range(3)]
+        ing.ingest(0, junk)
+        ing.ingest(10, [("m", (("id", "real"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 1)                     # budget full of junk
+        ing.ingest(SERIES_STALE_S + 10, [("m", (("id", "real"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 1)                     # junk went stale; real gets in
+        ing.ingest(SERIES_STALE_S + 20, [("m", (("id", "real"),), 2.0)] + junk)
+        self.assertEqual(ing.dropped["m"], 2)                     # junk returns: only 2 of 3 fit beside real
+        ing.ingest(SERIES_STALE_S + 30, [("m", (("id", "late"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 3)                     # the budget is full again
+
+    def test_uncapped_metrics_are_not_tracked(self):
+        from factory_core.ingest import Ingestor
+        from factory_core.tsdb import TSDB
+        ing = Ingestor(TSDB(), lambda n: "gauge")
+        ing.ingest(0, [("m", (("id", "a"),), 1.0)])
+        self.assertEqual(ing._last, {})
+
+
 class TraceExportTest(unittest.TestCase):
     class _Adapter:
         def trace_meta(self):
