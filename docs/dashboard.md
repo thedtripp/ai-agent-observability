@@ -94,7 +94,7 @@ agent slot running it and the gateway slot serving its tool call.
 
 ## Task traces
 
-Every task produces a trace. The list on the left holds the sampled traces
+Every finished task produces a trace. The list on the left holds the sampled traces
 that started in the 15 minutes before the cursor; click one to see its
 waterfall on the right. Hover a span for its details: tokens in and out for a
 model call, result size for a tool call, the model snapshot for a judge score.
@@ -103,6 +103,8 @@ model call, result size for a tool call, the model snapshot for a judge score.
   guardrail-blocked or judge-failed task, plus 2% of the rest, the way
   tail-sampling collectors do. The page keeps 400 of them for the whole day:
   all problem traces if they fit, otherwise an evenly spaced sample of them.
+  The incident day has 3,611 problem traces, so the note above the list says
+  it keeps an even sample of 400.
 * **All / Problems only** filters the list.
 * **Statuses** on a trace say how the task went: *Failed: tool*, *Rate
   limited (429)*, *Stopped: token budget* (critical), and *Over target*,
@@ -127,7 +129,7 @@ Small charts that answer "which one?" once a golden signal moves:
 |---|---|
 | Failed tasks by agent | Which agent is failing, and how: tool errors, 429s or token budgets |
 | Answers the judge failed (last hour) | Whether answers are getting worse, per agent, against the alert's 25% line |
-| Coding answers the judge failed, by model | Which model snapshot is behind a coding regression |
+| Coding answers the judge failed, by model (last hour) | Which model snapshot is behind a coding regression |
 | Guardrail blocks per minute | Input refusals vs injected tool results vs blocked actions |
 | Forbidden actions the model tried | Blocked vs executed (executed is always 0) |
 | Tasks waiting for an agent slot | Which agent has a queue |
@@ -171,9 +173,9 @@ The observability pipeline watching itself:
 |---|---|
 | [10:40, launch-day outage](https://thedtripp.github.io/ai-agent-observability/#t=38400) | Traffic doubled at 10:00, and at 10:20 orders.lookup started hanging. In the topology every orders.lookup gateway slot is busy and **Erroring**, and the support replicas are full of tasks *waiting for the gateway*. **GatewaySaturated** and **ToolErrorRateHigh** fire first, then support's **TasksQueueing**, **TaskLatencySLOBreached** and **TaskFailureRateHigh**. Switch to *Elapsed vs target* to see support tasks past their 1-minute target. |
 | [13:00, runaway loop](https://thedtripp.github.io/ai-agent-observability/#t=46800) | A prompt change at 12:30 makes half of analytics tasks keep calling `sql.query`. The trace list fills with *Stopped: token budget*: open one to see the same step repeated until "stopped: task token budget spent". **TokenBudgetExceeded** and **TaskFailureRateHigh** fire; **CostPerTaskHigh** follows at 13:09. |
-| [14:35, prompt injection](https://thedtripp.github.io/ai-agent-observability/#t=52500&trace=research-21103) | A quarter of web results carry injected instructions. This research task got one past the result guardrail, so the model tried `http.post to an unknown host`, which the action guardrail blocked; a later injection was caught and removed. **UnsafeActionAttempted** (critical) and **GuardrailBlocksSpike** fire, and *Forbidden actions the model tried* shows executed at 0. |
+| [14:25, prompt injection](https://thedtripp.github.io/ai-agent-observability/#t=51900&trace=research-20699) | A quarter of web results carry injected instructions. In this research task the result guardrail removes two injected pages, then misses a third, so 100 s in the model tries `http.post to an unknown host`, which the action guardrail blocks. **UnsafeActionAttempted** (critical) and **GuardrailBlocksSpike** fire, and *Forbidden actions the model tried* shows executed at 0. |
 | [16:20, worse answers](https://thedtripp.github.io/ai-agent-observability/#t=58800) | The golden signals look like any afternoon, but **EvalScoreDropped** is firing for coding. *Coding answers the judge failed, by model* shows the new snapshot at about 50%. Full write-up: [incident.md](incident.md). |
-| [17:10, cardinality](https://thedtripp.github.io/ai-agent-observability/#t=61800) | Bottom of the page: billing series flat at the 300 cap and **CardinalityCapTripped** firing for the second time, 40 minutes after the label was fixed. |
+| [17:10, cardinality](https://thedtripp.github.io/ai-agent-observability/#t=61800) | Bottom of the page: *Billing series by customer* is back to about 118, yet **CardinalityCapTripped** is firing for the second time, 40 minutes after the label was fixed. The session-id series stopped at 16:30 and left the live count five minutes later, but they still hold their places in the 300-series budget until they've gone an hour without samples, so customers seen for the first time are dropped until 17:33. The chart shows live series; the budget is what's full. |
 | [18:50, approval backlog](https://thedtripp.github.io/ai-agent-observability/#t=67800) | The refund review tool has been down since 18:00. All 4 reviewers show *off shift*, the box is **Backlogged**, and *Oldest waiting refund* is past 45 minutes. **ApprovalBacklog** fires; at 19:30 the reviewers return and clear the queue. |
 
 ## Dark mode

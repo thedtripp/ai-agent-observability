@@ -45,7 +45,7 @@ dropped from billing data until 17:33.
 | 15:30 to 15:37 | ingestion | `count(agent_customer_tokens_total)` climbs from about 120 customers to the 300-series cap. |
 | 15:37 | **CardinalityCapTripped** fires | `metric=agent_customer_tokens_total`. New series are dropped and counted, peaking at 164 dropped samples a second. Existing customers' series keep flowing. |
 | 15:48 | **EvalScoreDropped** fires | `agent=coding`. The judge's one-hour failure ratio for coding passes 25% (alert threshold, for 15 min). The window still holds 40 minutes of the old model, so the ratio understates the new one. |
-| 16:00 to 19:00 | evals | The coding failure ratio settles around 50% and peaks at 60%. Split by model, `snapshot-2026-12` averages about 51%. |
+| 16:00 to 19:00 | evals | The coding failure ratio settles around 50% and peaks at 60%. Split by model, `snapshot-2026-12` fails about 49% (122 of 250 judged answers). |
 | 16:30 | mitigation | Billing label fix deployed. The exporter restarts and the session-id series stop. |
 | 16:33 | **CardinalityCapTripped** resolves | No new series are arriving, so nothing is being dropped. The budget is still full. |
 | 16:45 | **CardinalityCapTripped** fires again | A customer seen for the first time that day can't get a series: the dead session-id series still hold the budget. About one sample every 5 seconds is dropped. |
@@ -78,9 +78,11 @@ dropped from billing data until 17:33.
   `model: snapshot-2026-12` on it. The rest of the trace looks normal: the
   same number of model and tool calls, no retries, no errors.
 * **Billing series by customer** and **Samples dropped by cardinality cap**
-  (bottom of the page): the series count jumps to 300 and goes flat, the drop
-  rate spikes at 15:37, and a second, smaller hump of drops runs from 16:45 to
-  17:33.
+  (bottom of the page): the series count jumps to 300 and stays there until
+  about 16:35, then falls back to about 118 once the session-id series stop
+  reporting. The budget doesn't fall with it: those series keep their places
+  in it for an hour. The drop rate spikes at 15:37, and a second, smaller hump
+  of drops runs from 16:45 to 17:33, while the chart shows only 118 series.
 
 ![Pipeline health](screenshots/pipeline-health.png)
 

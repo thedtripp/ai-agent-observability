@@ -126,8 +126,8 @@ histogram_quantile(0.95, sum by (le) (rate(agent_model_ttft_seconds_bucket[5m]))
 sum by (agent) (rate(agent_model_calls_total{outcome="rate_limited"}[5m])) / sum by (agent) (rate(agent_model_calls_total[5m]))
 
 # Are answers getting worse? Judge failures by agent, and by model snapshot
-sum by (agent) (rate(agent_evals_total{verdict="fail"}[1h])) / sum by (agent) (rate(agent_evals_total[1h]))
-sum by (model) (rate(agent_evals_total{agent="coding",verdict="fail"}[1h])) / sum by (model) (rate(agent_evals_total{agent="coding"}[1h]))
+sum by (agent) (rate(agent_evals_total{verdict="fail"}[1h])) / clamp_min(sum by (agent) (rate(agent_evals_total[1h])), 0.02)
+sum by (model) (rate(agent_evals_total{agent="coding",verdict="fail"}[1h])) / clamp_min(sum by (model) (rate(agent_evals_total{agent="coding"}[1h])), 0.02)
 agent_model_info
 
 # Safety: what the guardrails blocked, and whether anything unsafe ran (should be 0)

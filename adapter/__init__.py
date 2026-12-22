@@ -273,7 +273,7 @@ class AgentPlatformAdapter(Adapter):
     def trace_meta(self):
         return {
             "title": "Task traces", "noun": "task", "window_s": 900,
-            "description": ("One trace per task: each model call, tool call, guardrail check, gateway wait and "
+            "description": ("One trace per finished task: each model call, tool call, guardrail check, gateway wait and "
                             "retry, and the judge's score if it was judged. Every failed, slow, refused, "
                             "guardrail-blocked or judge-failed task is kept, plus 2% of the rest."),
             "kinds": [{"id": "task", "label": "Task"}, {"id": "model", "label": "Model call"},

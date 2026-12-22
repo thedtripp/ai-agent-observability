@@ -15,7 +15,7 @@ incident timeline.
 * **Live dashboard: https://thedtripp.github.io/ai-agent-observability/**.
   The guide to reading it, with a six-stop tour of the day, is
   [docs/dashboard.md](docs/dashboard.md).
-* Querying the data (PromQL subset, CLI, HTTP API, 27 recipes):
+* Querying the data (PromQL subset, CLI, HTTP API, 25 recipes):
   [docs/query-language.md](docs/query-language.md).
 * Worked incident: [docs/incident.md](docs/incident.md). A new model snapshot
   writes worse code. Every task still succeeds, latency and cost don't move,
@@ -150,7 +150,7 @@ projects.
   without a tool result the agent needed are more likely to fail.
 * **Billing.** Tokens are also counted per customer (150 customers, with
   Pareto-distributed usage); about 120 appear on a normal day.
-* **Traces.** Every task produces a trace: the task as the root span, and each
+* **Traces.** Every finished task produces a trace: the task as the root span, and each
   model call, tool call (retries labelled), guardrail check, gateway wait, slot
   wait, refund review and judge score as children, with tokens and cost. Like
   a tail-sampling collector, the platform keeps every failed, slow, refused,
@@ -199,8 +199,8 @@ twice.
 ## Scenarios and the alerts each one must trip
 
 Checked by `tests/test_agents.py` at seed 42; `normal` is also checked at
-seeds 1, 2 and 3. Fault scenarios are 4 to 6 h long; `normal` and `incident`
-are 24 h.
+seeds 1, 2 and 3. Fault scenarios are 6 h long; `normal` and `incident` are
+24 h.
 
 | Scenario | Fault | Must fire (and nothing else) |
 |---|---|---|
@@ -285,8 +285,9 @@ the day.
 ## Measured numbers
 
 Measured on a 4-vCPU Intel Xeon @ 2.10 GHz cloud container, single-threaded
-CPython 3.13, in three consecutive runs of `python run.py bench`. Every build
-re-measures these and prints them on the dashboard.
+CPython 3.13, in six runs of `python run.py bench`. The container is shared and
+noisy: the same code varied by up to 40% between runs. Every build re-measures
+these and prints them on the dashboard.
 
 | What | Result |
 |---|---|
@@ -294,15 +295,18 @@ re-measures these and prints them on the dashboard.
 | Samples ingested (incident run) | 4.80 M (290 K dropped by the cardinality cap) |
 | Stored series | 771 |
 | Points held across all tiers | 5.64 M (~90 MB at 16 B/point) |
-| End-to-end (simulate + scrape + ingest + store) | 22.5 to 25.5 s wall, 190 to 210 K samples/s |
-| Ingestion + storage only | 0.78 to 0.88 M samples/s |
-| Query latency, 24 h range at 60 s step (235 queries: every panel and alert) | p50 5.2 to 5.6 ms, **p99 65 to 82 ms** |
-| Query latency, last hour at 10 s step (raw tier) | p50 1.5 to 1.6 ms, **p99 19 to 21 ms** |
+| End-to-end (simulate + scrape + ingest + store) | 19 to 27 s wall, 180 to 250 K samples/s |
+| Ingestion + storage only | 0.46 to 0.85 M samples/s |
+| Query latency, 24 h range at 60 s step (235 queries: every panel and alert) | p50 5.5 to 8.1 ms, **p99 76 to 103 ms** |
+| Query latency, last hour at 10 s step (raw tier) | p50 1.4 to 2.6 ms, **p99 19 to 32 ms** |
 
 **Latency budget:** p99 under 100 ms for a full-day dashboard query and under
-25 ms for a last-hour raw query. Both are met, with less margin than in the
-other projects: this adapter's queries include per-agent histograms over
-10-minute windows and hour-long eval and cost ratios. The simulation is the
+25 ms for a last-hour raw query. On this container the full-day budget was met
+in 5 of 6 runs and the last-hour budget in 3 of 6, so neither is met with any
+margin. This adapter's queries are heavier than the other projects': per-agent
+histograms over 10-minute windows and hour-long eval and cost ratios. The
+obvious fixes are precomputing those ratios as recording rules, or caching
+the coarser tiers' query results. The simulation is the
 slow part of a build, because it models every task, call and retry
 individually.
 
@@ -327,7 +331,9 @@ individually.
 * **Cardinality caps drop new series, never existing ones**, and a series
   leaves the budget after an hour without samples. The hour is the cost: a bad
   label keeps blocking real new customers for an hour after it's fixed, which
-  is the second firing of `CardinalityCapTripped`. A shorter expiry would let
+  is the second firing of `CardinalityCapTripped`. A full budget is scanned
+  for stale entries at most once per staleness horizon, not once per refused
+  sample, so a flood of bad labels costs almost nothing extra to refuse. A shorter expiry would let
   a metric that is merely bursty flap in and out of its budget.
 * **Blocked actions still page.** The action guardrail never fails here, so
   `UnsafeActionAttempted` could be a dashboard number. It pages as critical
