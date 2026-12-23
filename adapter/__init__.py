@@ -76,22 +76,12 @@ class AgentPlatformAdapter(Adapter):
                 Query("{agent} {outcome}",
                       f"sum by (agent, outcome) (rate(agent_tasks_finished_total{{{FAILED}}}[10m])) * 60"),
             ]),
-            Panel("evals", "Answers the judge failed", "breakdown", "ratio", [
-                Query("{agent}", 'sum by (agent) (rate(agent_evals_total{verdict="fail"}[1h])) / '
-                                 'sum by (agent) (rate(agent_evals_total[1h]))'),
-            ]),
-            Panel("evals_by_model", "Coding answers the judge failed, by model", "breakdown", "ratio", [
+            Panel("evals", "Answers the judge failed (last hour)", "breakdown", "ratio", [
+                Query("{agent}", EVAL_FAILS),
+            ], references=[{"label": "alert", "value": 0.25}]),
+            Panel("evals_by_model", "Coding answers the judge failed, by model (last hour)", "breakdown", "ratio", [
                 Query("{model}", 'sum by (model) (rate(agent_evals_total{agent="coding",verdict="fail"}[1h])) / '
-                                 'sum by (model) (rate(agent_evals_total{agent="coding"}[1h]))'),
-            ]),
-            Panel("billing", "Billing series by customer", "breakdown", "count", [
-                Query("Customers seen", "count(agent_customer_tokens_total)"),
-            ]),
-            Panel("cost_per_task", "Cost per task (last hour) / budget", "breakdown", "ratio", [
-                Query("{agent}", f"{COST_PER_TASK} / max by (agent) (agent_cost_per_task_budget_dollars)"),
-            ]),
-            Panel("spend", "Model spend per hour", "breakdown", "count", [
-                Query("{agent}", "sum by (agent) (rate(agent_cost_dollars_total[15m])) * 3600"),
+                                 'clamp_min(sum by (model) (rate(agent_evals_total{agent="coding"}[1h])), 0.02)'),
             ]),
             Panel("guardrails", "Guardrail blocks per minute", "breakdown", "per_min", [
                 Query("{check}", 'sum by (check) (rate(agent_guardrail_checks_total{verdict="block"}[5m])) * 60'),
@@ -99,12 +89,8 @@ class AgentPlatformAdapter(Adapter):
             Panel("unsafe", "Forbidden actions the model tried", "breakdown", "count", [
                 Query("{result}", "sum by (result) (increase(agent_unsafe_actions_total[10m]))"),
             ]),
-            Panel("approvals", "Refunds waiting for a human reviewer", "breakdown", "count", [
-                Query("Waiting", "agent_approvals_pending"),
-                Query("Reviewers on shift", "agent_approval_reviewers"),
-            ]),
-            Panel("approval_age", "Oldest waiting refund", "breakdown", "seconds", [
-                Query("Age", "agent_approval_oldest_pending_seconds"),
+            Panel("waiting", "Tasks waiting for an agent slot", "breakdown", "count", [
+                Query("{agent}", "sum by (agent) (agent_tasks_waiting)"),
             ]),
             Panel("tool_errors", "Failed tool calls by tool", "breakdown", "per_min", [
                 Query("{tool}", f"{TOOL_BAD} * 60"),
@@ -136,8 +122,21 @@ class AgentPlatformAdapter(Adapter):
             Panel("tokens", "Model tokens per second", "breakdown", "per_second", [
                 Query("{direction}", "sum by (direction) (rate(agent_tokens_total[5m]))"),
             ]),
-            Panel("waiting", "Tasks waiting for an agent slot", "breakdown", "count", [
-                Query("{agent}", "sum by (agent) (agent_tasks_waiting)"),
+            Panel("cost_per_task", "Cost per task (last hour) / budget", "breakdown", "ratio", [
+                Query("{agent}", f"{COST_PER_TASK} / max by (agent) (agent_cost_per_task_budget_dollars)"),
+            ]),
+            Panel("spend", "Model spend per hour", "breakdown", "count", [
+                Query("{agent}", "sum by (agent) (rate(agent_cost_dollars_total[15m])) * 3600"),
+            ]),
+            Panel("billing", "Billing series by customer", "breakdown", "count", [
+                Query("Customers seen", "count(agent_customer_tokens_total)"),
+            ]),
+            Panel("approvals", "Refunds waiting for a human reviewer", "breakdown", "count", [
+                Query("Waiting", "agent_approvals_pending"),
+                Query("Reviewers on shift", "agent_approval_reviewers"),
+            ]),
+            Panel("approval_age", "Oldest waiting refund", "breakdown", "seconds", [
+                Query("Age", "agent_approval_oldest_pending_seconds"),
             ]),
             Panel("ingest_series", "Stored series", "ingestion", "count", [
                 Query("Series", "factory_tsdb_series"),
@@ -241,7 +240,7 @@ class AgentPlatformAdapter(Adapter):
                 cells.append({"id": f"reviewer-{i + 1}", "values": {"elapsed": round((now - requested) / 900, 3)},
                               "tag": f"support task {tid}", "category": "reviewing a refund"})
         status = "backlogged" if m.approvals and now - m.approvals[0][2] > 900 else "ok"
-        groups.append({"id": "reviewers", "label": f"reviewers ({len(m.approvals)} waiting)",
+        groups.append({"id": "reviewers", "label": "refund reviewers",
                        "section": "people", "status": status, "cells": cells})
         return {"layout": "grid", "groups": groups}
 
@@ -274,8 +273,9 @@ class AgentPlatformAdapter(Adapter):
     def trace_meta(self):
         return {
             "title": "Task traces", "noun": "task", "window_s": 900,
-            "description": ("One trace per task: each model call, each tool call, time waiting at the "
-                            "gateway, and retries. Every failed or slow task is kept, plus 2% of the rest."),
+            "description": ("One trace per finished task: each model call, tool call, guardrail check, gateway wait and "
+                            "retry, and the judge's score if it was judged. Every failed, slow, refused, "
+                            "guardrail-blocked or judge-failed task is kept, plus 2% of the rest."),
             "kinds": [{"id": "task", "label": "Task"}, {"id": "model", "label": "Model call"},
                       {"id": "tool", "label": "Tool call"}, {"id": "gateway", "label": "Gateway wait"},
                       {"id": "guardrail", "label": "Guardrail"}, {"id": "approval", "label": "Refund"},
