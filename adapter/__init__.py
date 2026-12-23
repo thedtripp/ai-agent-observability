@@ -28,6 +28,8 @@ COST_PER_TASK = ("sum by (agent) (rate(agent_cost_dollars_total[1h])) / "
                  "sum by (agent) (rate(agent_tasks_finished_total[1h]))")
 GUARD_BLOCKS = ('sum by (agent, check) '
                 '(increase(agent_guardrail_checks_total{verdict="block",check!="action"}[10m]))')
+EVAL_FAILS = ('sum by (agent) (rate(agent_evals_total{verdict="fail"}[1h])) / '
+              'clamp_min(sum by (agent) (rate(agent_evals_total[1h])), 0.02)')
 GATEWAY_USE = "agent_gateway_inflight / agent_gateway_limit"
 SLOT_USE = "agent_tasks_running / agent_task_slots"
 
@@ -42,9 +44,9 @@ class AgentPlatformAdapter(Adapter):
     title = "AI Agent Observability"
     tagline = ("A simulated AI agent platform: four agents answer tasks by calling a model and calling tools "
                "through a gateway, watched through golden signals, task traces and alerts.")
-    default_scenario = "prompt_injection"
+    default_scenario = "incident"
     topology_interval_s = 300
-    cardinality_caps = {}
+    cardinality_caps = {"agent_customer_tokens_total": 300}
 
     def scenarios(self):
         return _scenarios()
@@ -73,6 +75,17 @@ class AgentPlatformAdapter(Adapter):
             Panel("outcomes", "Failed tasks by agent", "breakdown", "per_min", [
                 Query("{agent} {outcome}",
                       f"sum by (agent, outcome) (rate(agent_tasks_finished_total{{{FAILED}}}[10m])) * 60"),
+            ]),
+            Panel("evals", "Answers the judge failed", "breakdown", "ratio", [
+                Query("{agent}", 'sum by (agent) (rate(agent_evals_total{verdict="fail"}[1h])) / '
+                                 'sum by (agent) (rate(agent_evals_total[1h]))'),
+            ]),
+            Panel("evals_by_model", "Coding answers the judge failed, by model", "breakdown", "ratio", [
+                Query("{model}", 'sum by (model) (rate(agent_evals_total{agent="coding",verdict="fail"}[1h])) / '
+                                 'sum by (model) (rate(agent_evals_total{agent="coding"}[1h]))'),
+            ]),
+            Panel("billing", "Billing series by customer", "breakdown", "count", [
+                Query("Customers seen", "count(agent_customer_tokens_total)"),
             ]),
             Panel("cost_per_task", "Cost per task (last hour) / budget", "breakdown", "ratio", [
                 Query("{agent}", f"{COST_PER_TASK} / max by (agent) (agent_cost_per_task_budget_dollars)"),
@@ -170,6 +183,10 @@ class AgentPlatformAdapter(Adapter):
                       "The model tried a forbidden action (the action guardrail blocked it)", "errors", "count"),
             AlertRule("ApprovalBacklog", "agent_approval_oldest_pending_seconds", ">", 900, 5 * 60, "warning",
                       "A refund waiting more than 15 m for a human reviewer", "latency", "seconds"),
+            # the floor (72 judged answers an hour) keeps a quiet night from reading as a regression
+            AlertRule("EvalScoreDropped", EVAL_FAILS, ">", 0.25, 15 * 60, "warning",
+                      "More than 25% of an agent's judged answers failing over the last hour, for 15 m",
+                      "errors", "ratio"),
             AlertRule("CardinalityCapTripped",
                       "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m]))", ">", 0, 0,
                       "warning", "A metric exceeded its label-cardinality budget; new series dropped",
@@ -262,11 +279,13 @@ class AgentPlatformAdapter(Adapter):
             "kinds": [{"id": "task", "label": "Task"}, {"id": "model", "label": "Model call"},
                       {"id": "tool", "label": "Tool call"}, {"id": "gateway", "label": "Gateway wait"},
                       {"id": "guardrail", "label": "Guardrail"}, {"id": "approval", "label": "Refund"},
+                      {"id": "eval", "label": "Judge score"},
                       {"id": "wait", "label": "Waiting for a slot"}],
             "statuses": {
                 "ok": {"label": "OK", "level": "good"},
                 "slow": {"label": "Over target", "level": "warning"},
                 "guarded": {"label": "Guardrail blocked something", "level": "warning"},
+                "eval_fail": {"label": "Judge failed the answer", "level": "warning"},
                 "blocked": {"label": "Blocked", "level": "warning"},
                 "refused": {"label": "Refused by input guardrail", "level": "warning"},
                 "budget_exceeded": {"label": "Stopped: token budget", "level": "critical"},

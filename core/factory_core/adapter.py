@@ -118,8 +118,12 @@ class Adapter:
           "spans": [{"id": str, "parent": span id | None, "name": str, "kind": str,
                      "start": s after the trace start, "duration": s, "status": str,
                      "attrs": {...}}]}]
-        Export keeps every trace whose status is not "good" (see trace_meta)
-        and fills the rest of its budget with evenly spaced good ones."""
+        Traces may come in any order; export sorts them by t. It keeps every
+        trace whose status level is not "good" (see trace_meta) if they fit in
+        its budget of 400, otherwise an evenly spaced sample of them, and fills
+        any room left with evenly spaced good ones. A trace keeps at most 80
+        spans: roots, non-ok spans and their ancestors first, then the
+        earliest others; the dashboard says when spans were left out."""
         return []
 
     def trace_meta(self) -> dict:

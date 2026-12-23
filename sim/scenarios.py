@@ -68,6 +68,14 @@ def AWAY(start, end, away=4, why="the review tool is down"):
     return Fault("reviewers_away", start, end, {"away": away, "why": why})
 
 
+def ROLLOUT(start, end, model="snapshot-2026-12", drop=None):
+    return Fault("model_rollout", start, end, {"model": model, "drop": drop or {"coding": 0.35}})
+
+
+def LABEL_BUG(start, end):
+    return Fault("billing_label_bug", start, end, {})
+
+
 def scenarios() -> dict:
     day = _window(DIURNAL, 9, 6)     # 6 h scenarios run 09:00-15:00 traffic
     return {
@@ -100,4 +108,18 @@ def scenarios() -> dict:
             "approval_backlog", "6 h: the refund review tool is down from 02:00 to 03:30, so no reviewer can work "
                                 "the queue. Refunds over $100 pile up; reviewers clear the backlog after.",
             6 * H, day, [AWAY(120 * M, 210 * M)]),
+        "eval_regression": Scenario(
+            "eval_regression", "6 h: at 02:00 every agent moves to a new model snapshot, which writes worse code. "
+                               "Coding tasks still succeed, just as fast; only the judge's scores drop. "
+                               "Rolled back at 04:00.",
+            6 * H, day, [ROLLOUT(120 * M, 240 * M)]),
+        "incident": Scenario(
+            "incident", "24 h launch day. 10:00 traffic doubles and orders.lookup degrades under it; 12:30 a "
+                        "prompt change loops analytics; 14:00 injected web pages; 15:30 a new model snapshot "
+                        "and a billing-label bug ship together; 18:00 the refund review tool goes down.",
+            24 * H, DIURNAL,
+            [SURGE(10 * H, 11 * H, factor=2), OUTAGE(10 * H + 20 * M, 11 * H),
+             LOOP(12 * H + 30 * M, 13 * H + 30 * M), INJECTION(14 * H, 15 * H),
+             ROLLOUT(15 * H + 30 * M, 19 * H), LABEL_BUG(15 * H + 30 * M, 16 * H + 30 * M),
+             AWAY(18 * H, 19 * H + 30 * M)]),
     }
