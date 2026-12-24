@@ -5,6 +5,7 @@ scenario must trip the alerts it exists to demonstrate, and the fault-free
 day must trip none. Keep EXPECTED in step with sim/scenarios.py.
 """
 
+import multiprocessing
 import sys
 import unittest
 from pathlib import Path
@@ -62,13 +63,32 @@ EXPECTED = {
                  ("EvalScoreDropped", "agent=coding"), ("ApprovalBacklog", "")},
 }
 
-_runs = {}
+OTHER_SEEDS = (1, 2, 3)
+
+_pool = None
+_runs = {}  # (scenario, seed) -> AsyncResult
+
+
+def _simulate(scenario, seed):
+    return sim.run(ADAPTER, scenario, seed=seed, topology=False)
+
+
+def setUpModule():
+    """Simulated days take almost all of the time, so start every one the tests share now, one per core."""
+    global _pool
+    _pool = multiprocessing.Pool()
+    for key in [(s, 42) for s in EXPECTED] + [("normal", seed) for seed in OTHER_SEEDS]:
+        _runs[key] = _pool.apply_async(_simulate, key)
+
+
+def tearDownModule():
+    _pool.terminate()  # when only some tests ran, nobody waits for the other days
+    _pool.join()
+    _runs.clear()
 
 
 def run(scenario, seed=42):
-    if (scenario, seed) not in _runs:
-        _runs[scenario, seed] = sim.run(ADAPTER, scenario, seed=seed, topology=False)
-    return _runs[scenario, seed]
+    return _runs[scenario, seed].get()
 
 
 def fired(scenario, seed=42):
@@ -92,7 +112,7 @@ class FaultInjectionTest(unittest.TestCase):
                 self.assertEqual(fired(scenario), expected)
 
     def test_normal_day_is_quiet_on_other_seeds(self):
-        for seed in (1, 2, 3):
+        for seed in OTHER_SEEDS:
             with self.subTest(seed=seed):
                 self.assertEqual(fired("normal", seed), set())
 
