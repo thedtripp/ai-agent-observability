@@ -88,7 +88,8 @@ def tearDownModule():
 
 
 def run(scenario, seed=42):
-    return _runs[scenario, seed].get()
+    # A pool never reports a day whose process was killed (out of memory, say), so don't wait for ever.
+    return _runs[scenario, seed].get(timeout=600)
 
 
 def fired(scenario, seed=42):
